@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Environment variables
+.env
+.env.local
+
+# Generated local indexes & stores
+data_store/
+
+# Build output
+client/dist/
+dist/
+
+# Logs
+*.log
+
+# External read-only dataset (Option A: kept local, not committed)
+mwi_dataset/
