@@ -17,7 +17,7 @@ export default function App() {
       <div className="max-w-lg w-full rounded-2xl border border-slate-800 bg-slate-900/80 p-6 shadow-xl space-y-4">
         <div className="flex items-center gap-3">
           <ShieldCheck className="w-6 h-6 text-emerald-400" />
-          <h1 className="text-xl font-semibold">MWI Enterprise Investigation RAG</h1>
+          <h1 className="text-xl font-semibold">Neo — MWI Enterprise Investigation</h1>
         </div>
         <p className="text-sm text-slate-400">
           Commit 1 scaffold active. Checking backend health and database connectors.

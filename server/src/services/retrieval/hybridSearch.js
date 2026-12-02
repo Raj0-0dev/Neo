@@ -1,0 +1,188 @@
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import { env } from '../../config/env.js';
+import { extractEntityIds, extractShadowNumbers } from '../../ingest/chunkUtils.js';
+import { embedQuery } from './embedder.js';
+import { searchKnowledgeVectors } from './vectorStore.js';
+
+const RRF_K = 60;
+const EXACT_ID_BOOST = 0.02;
+const VALID_SOURCE_TYPES = new Set(['document', 'email', 'email_attachment', 'slack']);
+const STOP_WORDS = new Set([
+  'the', 'is', 'are', 'was', 'were', 'what', 'when', 'where', 'who', 'why', 'how',
+  'and', 'or', 'for', 'with', 'from', 'that', 'this', 'into', 'about', 'all', 'any',
+]);
+
+let analyticsDb = null;
+
+function getAnalyticsReadDb() {
+  if (analyticsDb) return analyticsDb;
+  const dbPath = path.join(env.DATA_STORE_DIR, 'analytics_logs.db');
+  analyticsDb = new Database(dbPath, { readonly: true, fileMustExist: true });
+  analyticsDb.pragma('query_only = ON');
+  return analyticsDb;
+}
+
+/**
+ * Build a hyphen-safe, quoted FTS5 MATCH expression from a natural language or ID query.
+ */
+export function buildSafeFtsQuery(rawQuery) {
+  if (!rawQuery || typeof rawQuery !== 'string') return '';
+
+  const shadowNums = extractShadowNumbers(rawQuery);
+  const cleaned = rawQuery.replace(/['"`*()^:{}[\]]/g, ' ');
+  const rawTokens = cleaned.split(/\s+/).filter(Boolean);
+
+  const tokens = [];
+  const seen = new Set();
+
+  for (const tok of [...rawTokens, ...shadowNums]) {
+    const cleanTok = tok.replace(/^[,;.!?]+|[,;.!?]+$/g, '');
+    if (cleanTok.length < 2) continue;
+    const lower = cleanTok.toLowerCase();
+    if (STOP_WORDS.has(lower) && rawTokens.length > 2) continue;
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      tokens.push(`"${cleanTok.replace(/"/g, '')}"`);
+    }
+  }
+
+  return tokens.slice(0, 16).join(' OR ');
+}
+
+/**
+ * Query SQLite FTS5 knowledge_fts with optional source_type and date filters.
+ */
+export function searchKnowledgeFts(
+  queryText,
+  { limit = 20, sourceType = null, startDate = null, endDate = null } = {},
+) {
+  const ftsMatch = buildSafeFtsQuery(queryText);
+  if (!ftsMatch) return [];
+
+  const db = getAnalyticsReadDb();
+  const whereClauses = ['knowledge_fts MATCH ?'];
+  const params = [ftsMatch];
+
+  if (sourceType && VALID_SOURCE_TYPES.has(sourceType)) {
+    whereClauses.push('kc.source_type = ?');
+    params.push(sourceType);
+  }
+  if (startDate) {
+    whereClauses.push("kc.timestamp_utc != '' AND kc.timestamp_utc >= ?");
+    params.push(startDate);
+  }
+  if (endDate) {
+    whereClauses.push("kc.timestamp_utc != '' AND kc.timestamp_utc <= ?");
+    params.push(endDate);
+  }
+
+  params.push(limit);
+
+  const sql = `
+    SELECT
+      kc.chunk_id,
+      kc.source_type,
+      kc.filename,
+      kc.citation_tag,
+      kc.title,
+      kc.section,
+      kc.timestamp_utc,
+      kc.parent_email_id,
+      kc.entity_ids,
+      kc.text,
+      bm25(knowledge_fts) AS bm25_score
+    FROM knowledge_fts
+    JOIN knowledge_chunks kc ON kc.id = knowledge_fts.rowid
+    WHERE ${whereClauses.join(' AND ')}
+    ORDER BY bm25_score ASC
+    LIMIT ?
+  `;
+
+  const rows = db.prepare(sql).all(...params);
+  return rows.map((row, idx) => ({
+    chunk_id: row.chunk_id,
+    source_type: row.source_type,
+    filename: row.filename,
+    citation_tag: row.citation_tag,
+    title: row.title,
+    section: row.section,
+    timestamp_utc: row.timestamp_utc,
+    parent_email_id: row.parent_email_id,
+    entity_ids: row.entity_ids ? row.entity_ids.split(' ').filter(Boolean) : [],
+    text: row.text,
+    fts_rank: idx + 1,
+    bm25_score: row.bm25_score,
+  }));
+}
+
+/**
+ * Run hybrid search: LanceDB vector top-20 + quoted FTS5 top-20 + RRF + exact-ID boost.
+ */
+export async function hybridSearch(
+  query,
+  { topK = 10, sourceType = null, startDate = null, endDate = null } = {},
+) {
+  const filters = { limit: 20, sourceType, startDate, endDate };
+
+  const [queryVector, ftsHits] = await Promise.all([
+    embedQuery(query),
+    Promise.resolve(searchKnowledgeFts(query, filters)),
+  ]);
+
+  const vectorHits = await searchKnowledgeVectors(queryVector, filters);
+
+  const fused = new Map();
+
+  const upsertHit = (hit, source) => {
+    if (!fused.has(hit.chunk_id)) {
+      fused.set(hit.chunk_id, {
+        ...hit,
+        rrf_score: 0,
+        exact_id_boost: 0,
+        match_sources: [],
+      });
+    }
+    const entry = fused.get(hit.chunk_id);
+    if (!entry.match_sources.includes(source)) {
+      entry.match_sources.push(source);
+    }
+    return entry;
+  };
+
+  for (const hit of vectorHits) {
+    const entry = upsertHit(hit, 'vector');
+    entry.rrf_score += 1 / (RRF_K + hit.vector_rank);
+    entry.vector_rank = hit.vector_rank;
+  }
+
+  for (const hit of ftsHits) {
+    const entry = upsertHit(hit, 'fts');
+    entry.rrf_score += 1 / (RRF_K + hit.fts_rank);
+    entry.fts_rank = hit.fts_rank;
+  }
+
+  // Exact-ID & normalized number boost
+  const queryIds = extractEntityIds(query);
+  const queryShadows = extractShadowNumbers(query);
+  const exactTargets = Array.from(new Set([...queryIds, ...queryShadows]));
+
+  for (const entry of fused.values()) {
+    if (exactTargets.length > 0) {
+      const hasMatch = exactTargets.some(
+        (id) =>
+          entry.entity_ids.includes(id) ||
+          entry.citation_tag.includes(id) ||
+          entry.text.includes(id),
+      );
+      if (hasMatch) {
+        entry.exact_id_boost = EXACT_ID_BOOST;
+        entry.rrf_score += EXACT_ID_BOOST;
+      }
+    }
+  }
+
+  return Array.from(fused.values())
+    .sort((a, b) => b.rrf_score - a.rrf_score)
+    .slice(0, topK);
+}
