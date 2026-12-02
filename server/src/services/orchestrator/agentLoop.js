@@ -1,6 +1,6 @@
 import { Type } from '@google/genai';
 import { env } from '../../config/env.js';
-import { generateWithTools, streamAnswer } from '../llm/llmClient.js';
+import { generateWithTools, streamAnswer, generateText } from '../llm/llmClient.js';
 import { hybridSearch } from '../retrieval/hybridSearch.js';
 import { ENTERPRISE_SCHEMA_PROMPT } from '../tools/schemaPrompt.js';
 import { queryEnterpriseDb } from '../tools/sqlTool.js';
@@ -14,6 +14,11 @@ import {
 import { runPreflight } from './preflight.js';
 import { rewriteQuery } from './rewriter.js';
 import { packContext } from './contextPacker.js';
+import {
+  GROUNDING_SYSTEM_PROMPT,
+  buildCitationRepairPrompt,
+} from '../verification/groundingPrompt.js';
+import { verifyGroundedAnswer } from '../verification/verifier.js';
 
 const MAX_ITERATIONS = 6;
 
@@ -367,7 +372,7 @@ Rules:
 export async function runAgentTurn({
   query,
   history = [],
-  synthesisSystemPrompt = DEFAULT_SYNTHESIS_PROMPT,
+  synthesisSystemPrompt = GROUNDING_SYSTEM_PROMPT,
   onStatus = null,
   onToken = null,
   abortSignal = null,
@@ -540,7 +545,7 @@ export async function runAgentTurn({
     },
   ];
 
-  const answer = await streamAnswer({
+  let answer = await streamAnswer({
     model: env.LLM_REASONING_MODEL,
     systemInstruction: synthesisSystemPrompt,
     contents: synthesisContents,
@@ -549,8 +554,46 @@ export async function runAgentTurn({
     abortSignal,
   });
 
+  // Phase 5: Deterministic <10ms post-generation verification + 1 targeted repair pass if citation is fabricated
+  let verification = verifyGroundedAnswer({
+    answer,
+    query,
+    turnEvidenceCorpus: packed.turnEvidenceCorpus,
+  });
+  let repaired = false;
+
+  if (verification.needsRepair && !abortSignal?.aborted) {
+    emitStatus('Repairing unverified citation tags...');
+    const repairPrompt = buildCitationRepairPrompt({
+      query,
+      draftAnswer: answer,
+      fabricatedCitations: verification.fabricatedCitations,
+      validCitations: Array.from(packed.turnEvidenceCorpus.citationTags),
+    });
+
+    const repairedText = await generateText({
+      model: env.LLM_REASONING_MODEL,
+      systemInstruction: synthesisSystemPrompt,
+      contents: [{ role: 'user', parts: [{ text: repairPrompt }] }],
+      temperature: 0,
+    });
+
+    if (repairedText && repairedText.trim()) {
+      answer = repairedText.trim();
+      repaired = true;
+      verification = verifyGroundedAnswer({
+        answer,
+        query,
+        turnEvidenceCorpus: packed.turnEvidenceCorpus,
+      });
+    }
+  }
+
   return {
     answer,
+    citations: verification.validCitations,
+    verification,
+    repaired,
     packed,
     turnEvidenceCorpus: packed.turnEvidenceCorpus,
     trace,
