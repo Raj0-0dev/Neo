@@ -17,7 +17,7 @@ const envSchema = z.object({
   MONGODB_URI: z.string().min(1).default('mongodb://127.0.0.1:27017/mwi_rag'),
   GEMINI_API_KEY: z.string().default(''),
   LLM_FAST_MODEL: z.string().min(1).default('gemini-2.5-flash'),
-  LLM_REASONING_MODEL: z.string().min(1).default('gemini-2.5-pro'),
+  LLM_REASONING_MODEL: z.string().min(1).default('gemini-2.5-flash'),
   EMBEDDING_MODEL: z.string().min(1).default('gemini-embedding-001'),
   DATASET_DIR: z.string().min(1).default('../mwi_dataset'),
   DATA_STORE_DIR: z.string().min(1).default('../data_store'),
