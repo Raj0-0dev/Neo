@@ -43,28 +43,28 @@ export default function FeedbackModal({ message, onClose, onSubmitted }) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 dark:bg-black/70 p-4">
       <form
         onSubmit={handleSubmit}
-        className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-5 shadow-2xl space-y-4"
+        className="w-full max-w-md rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111316] p-5 shadow-2xl space-y-4"
       >
         <div className="flex items-center justify-between">
-          <h3 className="font-semibold text-slate-100">Report Investigation Issue</h3>
+          <h3 className="font-semibold text-zinc-900 dark:text-zinc-100">Report Investigation Issue</h3>
           <button
             type="button"
             onClick={onClose}
-            className="p-1 text-slate-400 hover:text-slate-100 cursor-pointer"
+            className="p-1 text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         <div className="space-y-1.5">
-          <label className="text-xs font-medium text-slate-300">Issue Category</label>
+          <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">Issue Category</label>
           <select
             value={category}
             onChange={(e) => setCategory(e.target.value)}
-            className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-emerald-500"
+            className="w-full rounded-xl border border-zinc-300 dark:border-zinc-700 bg-[#FAF9F6] dark:bg-[#0B0C0E] px-3 py-2 text-sm text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-amber-500"
           >
             {CATEGORIES.map((c) => (
               <option key={c.value} value={c.value}>
@@ -75,23 +75,23 @@ export default function FeedbackModal({ message, onClose, onSubmitted }) {
         </div>
 
         <div className="space-y-1.5">
-          <label className="text-xs font-medium text-slate-300">Correction / Note (optional)</label>
+          <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">Correction / Note (optional)</label>
           <textarea
             rows={3}
             value={comment}
             onChange={(e) => setComment(e.target.value)}
             placeholder="What was wrong or missing?"
-            className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+            className="w-full rounded-xl border border-zinc-300 dark:border-zinc-700 bg-[#FAF9F6] dark:bg-[#0B0C0E] px-3 py-2 text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-amber-500"
           />
         </div>
 
-        {error && <p className="text-xs text-rose-400">{error}</p>}
+        {error && <p className="text-xs text-rose-600 dark:text-rose-400">{error}</p>}
 
         <div className="flex justify-end gap-2 pt-1">
           <button
             type="button"
             onClick={onClose}
-            className="px-3.5 py-2 rounded-xl border border-slate-700 text-xs text-slate-300 hover:bg-slate-800 cursor-pointer"
+            className="px-3.5 py-2 rounded-xl border border-zinc-300 dark:border-zinc-700 text-xs text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
           >
             Cancel
           </button>
