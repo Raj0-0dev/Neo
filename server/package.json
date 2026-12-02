@@ -1,0 +1,29 @@
+{
+  "name": "mwi-rag-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "MWI Enterprise Investigation Hybrid RAG + Read-Only SQL/Logs Backend",
+  "main": "src/app.js",
+  "scripts": {
+    "start": "node src/app.js",
+    "dev": "node --watch src/app.js",
+    "ingest": "node scripts/ingest.js",
+    "eval": "node scripts/eval.js"
+  },
+  "dependencies": {
+    "@google/genai": "^1.0.0",
+    "@lancedb/lancedb": "^0.18.0",
+    "better-sqlite3": "^11.8.1",
+    "cors": "^2.8.5",
+    "csv-parse": "^5.6.0",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "helmet": "^8.0.0",
+    "mammoth": "^1.8.0",
+    "mongoose": "^8.10.0",
+    "pdfjs-dist": "^4.10.38",
+    "zod": "^3.24.1"
+  }
+}
