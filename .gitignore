@@ -17,3 +17,6 @@ dist/
 
 # External read-only dataset (Option A: kept local, not committed)
 mwi_dataset/
+
+# Local evaluation scripts (kept local only)
+server/scripts/eval.*
