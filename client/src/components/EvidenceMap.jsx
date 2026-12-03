@@ -1,5 +1,15 @@
-import { useMemo } from 'react';
-import { FileText, Database, Terminal, Mail, Hash, Compass, ArrowUpRight } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import {
+  FileText,
+  Database,
+  Terminal,
+  Mail,
+  Hash,
+  Compass,
+  ArrowUpRight,
+  GitBranch,
+  Layers,
+} from 'lucide-react';
 
 const TYPE_COLORS = {
   DOC: {
@@ -35,6 +45,7 @@ function extractEntitiesFromAnswer(text) {
   const patterns = [
     /\bINC-\d{4}-\d+\b/g,
     /\b(?:EMP|CR|AG|PAY|TXN|STR|OVR|PRJ|PERM|EM|SL)-\d+\b/g,
+    /\b[A-Z]{2,8}-\d{2,8}\b/g,
     /\b(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?\b/g,
   ];
   for (const regex of patterns) {
@@ -63,7 +74,28 @@ export default function EvidenceMap({
   onSelectCitation,
   onInvestigateEntity,
 }) {
+  const [viewMode, setViewMode] = useState('graph');
   const entities = useMemo(() => extractEntitiesFromAnswer(answerText), [answerText]);
+
+  const siloGroups = useMemo(() => {
+    const order = ['DOC', 'SQL', 'LOG', 'EMAIL', 'SLACK'];
+    const labels = {
+      DOC: 'Documents & Policies',
+      SQL: 'Structured SQL Records',
+      LOG: 'System & Audit Logs',
+      EMAIL: 'Email Threads',
+      SLACK: 'Slack Discussions',
+    };
+    const grouped = new Map();
+    for (const c of citations) {
+      const key = TYPE_COLORS[c.type] ? c.type : 'DOC';
+      if (!grouped.has(key)) grouped.set(key, []);
+      grouped.get(key).push(c);
+    }
+    return order
+      .filter((k) => grouped.has(k))
+      .map((k) => ({ type: k, label: labels[k], items: grouped.get(k) }));
+  }, [citations]);
 
   const leftNodes = citations.slice(0, 7);
   const rightNodes = entities;
@@ -82,7 +114,105 @@ export default function EvidenceMap({
 
   return (
     <div className="mt-3 rounded-2xl border border-zinc-200 dark:border-[#302C26] bg-[#FAF9F6] dark:bg-[#131210] p-4 overflow-x-auto">
-      <div className="flex items-start justify-between text-[11px] font-medium uppercase tracking-wider text-zinc-500 mb-3">
+      {/* Header + Silo Breakdown + View Toggle */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-zinc-200/80 dark:border-[#2D2924]">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {siloGroups.map((g) => {
+            const meta = TYPE_COLORS[g.type] || TYPE_COLORS.DOC;
+            const Icon = meta.icon;
+            return (
+              <span
+                key={g.type}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-mono font-medium ${meta.pill}`}
+              >
+                <Icon className="w-3 h-3" />
+                {g.type} ({g.items.length})
+              </span>
+            );
+          })}
+        </div>
+
+        <div className="inline-flex rounded-lg border border-zinc-200 dark:border-[#302C26] bg-white dark:bg-[#1A1815] p-0.5 text-[11px]">
+          <button
+            type="button"
+            onClick={() => setViewMode('graph')}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md font-medium transition cursor-pointer ${
+              viewMode === 'graph'
+                ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+            }`}
+          >
+            <GitBranch className="w-3 h-3" />
+            Graph
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('flow')}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md font-medium transition cursor-pointer ${
+              viewMode === 'flow'
+                ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+            }`}
+          >
+            <Layers className="w-3 h-3" />
+            Silo Flow
+          </button>
+        </div>
+      </div>
+
+      {viewMode === 'flow' ? (
+        <div className="space-y-3">
+          {siloGroups.map((group, idx) => {
+            const meta = TYPE_COLORS[group.type] || TYPE_COLORS.DOC;
+            const Icon = meta.icon;
+            return (
+              <div key={group.type} className="relative pl-6">
+                {idx < siloGroups.length - 1 && (
+                  <div className="absolute left-[9px] top-6 bottom-[-14px] w-px bg-zinc-300 dark:bg-[#302C26]" />
+                )}
+                <div className="absolute left-0 top-1.5 w-5 h-5 rounded-full border border-zinc-300 dark:border-[#302C26] bg-white dark:bg-[#1F1D19] flex items-center justify-center">
+                  <Icon className="w-3 h-3 text-amber-600 dark:text-amber-400" />
+                </div>
+                <div className="text-[11px] font-semibold text-zinc-800 dark:text-zinc-200 mb-1.5">
+                  {group.label}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {group.items.map((c) => (
+                    <button
+                      key={c.label}
+                      type="button"
+                      onClick={() => onSelectCitation?.({ type: c.type, ref: c.ref, highlightTerms })}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-mono transition cursor-pointer ${meta.pill}`}
+                    >
+                      <span className="opacity-70">{c.num}.</span>
+                      <span>{shortRef(c.ref)}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+
+          {rightNodes.length > 0 && (
+            <div className="pt-2 border-t border-zinc-200/80 dark:border-[#2D2924] flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-medium text-zinc-500 mr-1">Linked Entities:</span>
+              {rightNodes.map((ent) => (
+                <button
+                  key={ent}
+                  type="button"
+                  onClick={() => onInvestigateEntity?.(ent)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-zinc-300 dark:border-[#3D3730] bg-white dark:bg-[#1F1D19] hover:border-amber-500 text-[11px] font-mono text-zinc-800 dark:text-zinc-200 cursor-pointer"
+                >
+                  {ent}
+                  <ArrowUpRight className="w-3 h-3 text-amber-600 dark:text-amber-400" />
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
+          <div className="flex items-start justify-between text-[11px] font-medium uppercase tracking-wider text-zinc-500 mb-3">
         <div>
           <div>Verified Sources ({leftNodes.length})</div>
           <div className="text-[10px] normal-case tracking-normal text-zinc-400 dark:text-zinc-500 font-normal">
@@ -195,6 +325,8 @@ export default function EvidenceMap({
           );
         })}
       </div>
+        </>
+      )}
     </div>
   );
 }

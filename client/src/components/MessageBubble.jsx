@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { User, Compass, ChevronDown, BookOpen, GitBranch, Cpu } from 'lucide-react';
+import { User, Compass, ChevronDown, BookOpen, GitBranch, Cpu, RotateCcw } from 'lucide-react';
 import EvidenceMap from './EvidenceMap.jsx';
 import AgentTrace from './AgentTrace.jsx';
 
@@ -63,6 +63,7 @@ function extractHighlightTerms(text) {
 
   const patterns = [
     /\b(?:EMP|CR|AG|PAY|TXN|STR|OVR|PRJ|PERM|EM|SL|THR)-\d+\b/g,
+    /\b[A-Z]{2,8}-\d{2,8}\b/g,
     /\bINC-\d{4}-\d+\b/g,
     /\bPG_ERR_\d+\b|\bERR_[A-Z0-9_]+\b/g,
     /\b(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?\b/g,
@@ -199,6 +200,7 @@ export default function MessageBubble({
   message,
   onSelectCitation,
   onInvestigateEntity = null,
+  onRetry = null,
   renderFooter = null,
 }) {
   const [traceOpen, setTraceOpen] = useState(false);
@@ -323,6 +325,16 @@ export default function MessageBubble({
               </div>
 
               {renderFooter && renderFooter(message)}
+              {message.isError && onRetry && (
+                <button
+                  type="button"
+                  onClick={onRetry}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-700/60 bg-rose-950/50 hover:bg-rose-900/60 text-xs font-medium text-rose-200 transition cursor-pointer ml-auto"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Retry
+                </button>
+              )}
             </div>
 
             {activePanel === 'citations' && citations.length > 0 && (

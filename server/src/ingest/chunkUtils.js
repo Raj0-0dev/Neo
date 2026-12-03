@@ -17,6 +17,7 @@ const ENTITY_PATTERNS = [
   /\bPG_ERR_\d+\b/g,
   /\bERR_[A-Z0-9_]+\b/g,
   /\bIN-[A-Z0-9]{2,6}-\d{2}-\d{4,6}\b/g,
+  /\b[A-Z]{2,8}-\d{2,8}\b/g,
   /\b(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?\b/g,
 ];
 

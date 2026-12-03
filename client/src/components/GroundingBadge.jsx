@@ -25,6 +25,7 @@ export default function GroundingBadge({ verification }) {
   const Icon = style.icon;
   const coveragePct = Math.round((verification.citationCoverage ?? 1) * 100);
   const flags = verification.unverifiedFlags || [];
+  const claimAudit = verification.claimAudit;
 
   return (
     <div className="relative inline-block">
@@ -36,11 +37,16 @@ export default function GroundingBadge({ verification }) {
         <Icon className="w-3.5 h-3.5" />
         <span>{tier}</span>
         <span className="opacity-75">({verification.groundingScore ?? 100})</span>
+        {claimAudit?.enabled && (
+          <span className="opacity-80 font-mono text-[10px]">
+            • {claimAudit.supportedClaims}/{claimAudit.totalClaims} claims
+          </span>
+        )}
         <ChevronDown className={`w-3 h-3 transition ${open ? 'rotate-180' : ''}`} />
       </button>
 
       {open && (
-        <div className="absolute left-0 bottom-full mb-2 w-72 z-30 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#171A1F] p-3.5 shadow-xl text-xs space-y-2">
+        <div className="absolute left-0 bottom-full mb-2 w-80 z-30 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#171A1F] p-3.5 shadow-xl text-xs space-y-2">
           <div className="flex items-center justify-between text-zinc-600 dark:text-zinc-300">
             <span>Citation Coverage</span>
             <span className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">{coveragePct}%</span>
@@ -51,8 +57,31 @@ export default function GroundingBadge({ verification }) {
               {verification.validCitations?.length ?? 0} / {verification.emittedCitations?.length ?? 0}
             </span>
           </div>
+          {claimAudit?.enabled && (
+            <div className="flex items-center justify-between text-zinc-600 dark:text-zinc-300">
+              <span>Claims Verified (NLI)</span>
+              <span className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">
+                {claimAudit.supportedClaims} / {claimAudit.totalClaims}
+              </span>
+            </div>
+          )}
           {verification.repaired && (
             <div className="text-amber-700 dark:text-amber-300">Auto-repaired invalid citation tag(s)</div>
+          )}
+          {claimAudit?.enabled && claimAudit.claims?.length > 0 && (
+            <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 space-y-1 max-h-36 overflow-y-auto">
+              <div className="font-medium text-zinc-800 dark:text-zinc-300">Claim Audit</div>
+              {claimAudit.claims.map((c, idx) => (
+                <div key={idx} className="flex items-start gap-1.5 text-[11px]">
+                  <span className={c.supported ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                    {c.supported ? '✓' : '✗'}
+                  </span>
+                  <span className="text-zinc-600 dark:text-zinc-400 line-clamp-2">
+                    {c.reason || c.claim}
+                  </span>
+                </div>
+              ))}
+            </div>
           )}
           {flags.length > 0 ? (
             <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 space-y-1">

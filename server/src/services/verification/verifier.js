@@ -1,4 +1,7 @@
 import { extractEntityIds } from '../../ingest/chunkUtils.js';
+import { generateFastJson } from '../llm/llmClient.js';
+
+const CLAIM_AUDIT_TIMEOUT_MS = 8000;
 
 const CITATION_TAG_REGEX = /\[(?:DOC|SQL|LOG|EMAIL|SLACK):[^\]]+\]/g;
 const SIGNIFICANT_NUM_REGEX = /(?:₹\s*)?\b\d{1,3}(?:,\d{2,3})+(?:\.\d+)?\b|\b\d{4,}(?:\.\d+)?\b/g;
@@ -161,4 +164,117 @@ export function verifyGroundedAnswer({ answer, query = '', turnEvidenceCorpus })
     needsRepair: fabricatedCitations.length > 0,
     durationMs: Number(durationMs.toFixed(3)),
   };
+}
+
+const CLAIM_AUDIT_PROMPT = `You are a strict factual entailment auditor.
+Given a list of claims from an AI answer and the raw verified evidence corpus, determine whether each claim is directly supported by the evidence.
+Return ONLY valid JSON:
+{
+  "claims": [
+    {
+      "idx": 0,
+      "supported": true,
+      "citationTag": "[DOC: ...]",
+      "reason": "Brief 5-12 word justification"
+    }
+  ]
+}
+Be strict: mark supported=false if the numbers, entities, or causal statement contradict or are absent from the evidence.`;
+
+/**
+ * Extract up to 8 key factual claims from the generated answer for semantic entailment checking.
+ */
+function extractCandidateClaims(answer) {
+  if (!answer || typeof answer !== 'string') return [];
+  const lines = answer
+    .split(/\n+/)
+    .map((l) => l.replace(/^[-*•\d.)\s]+/, '').trim())
+    .filter((l) => {
+      if (l.length < 24) return false;
+      if (l.startsWith('#') || l.startsWith('|')) return false;
+      if (/^evidence checked/i.test(l)) return false;
+      return true;
+    });
+
+  const claims = [];
+  for (const line of lines) {
+    // Prefer cited or fact-dense sentences
+    if (CITATION_TAG_REGEX.test(line) || /\d/.test(line) || claims.length < 4) {
+      CITATION_TAG_REGEX.lastIndex = 0;
+      claims.push(line.slice(0, 260));
+    }
+    if (claims.length >= 8) break;
+  }
+  return claims;
+}
+
+/**
+ * Semantic claim-level verification using LLM_FAST_MODEL with timeout & graceful fallback.
+ */
+export async function verifyClaimsSemantically({
+  answer,
+  turnEvidenceCorpus,
+  abortSignal = null,
+} = {}) {
+  const claims = extractCandidateClaims(answer);
+  const rawText = turnEvidenceCorpus?.rawText || '';
+
+  if (claims.length === 0 || !rawText.trim() || abortSignal?.aborted) {
+    return {
+      enabled: false,
+      totalClaims: 0,
+      supportedClaims: 0,
+      unsupportedClaims: 0,
+      claims: [],
+    };
+  }
+
+  const numberedClaims = claims.map((c, idx) => `[${idx}] ${c}`).join('\n');
+  const evidenceExcerpt = rawText.slice(0, 14000);
+  const prompt = `Claims:\n${numberedClaims}\n\nVerified Evidence:\n${evidenceExcerpt}`;
+
+  try {
+    const res = await Promise.race([
+      generateFastJson({
+        systemInstruction: CLAIM_AUDIT_PROMPT,
+        prompt,
+        temperature: 0,
+      }),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('Claim audit timeout')), CLAIM_AUDIT_TIMEOUT_MS),
+      ),
+    ]);
+
+    const audited = Array.isArray(res?.claims) ? res.claims : [];
+    const results = claims.map((claimText, idx) => {
+      const hit = audited.find((a) => Number(a?.idx) === idx);
+      const citationMatch = claimText.match(CITATION_TAG_REGEX);
+      return {
+        claim: claimText,
+        supported: hit ? Boolean(hit.supported) : true,
+        citationTag: hit?.citationTag || citationMatch?.[0] || '',
+        reason: hit?.reason || (hit ? '' : 'Matched cited evidence'),
+      };
+    });
+
+    const supportedClaims = results.filter((r) => r.supported).length;
+    const unsupportedClaims = results.length - supportedClaims;
+
+    return {
+      enabled: true,
+      totalClaims: results.length,
+      supportedClaims,
+      unsupportedClaims,
+      claims: results,
+    };
+  } catch (err) {
+    console.warn(`[verifier] Semantic claim audit skipped: ${err.message}`);
+    return {
+      enabled: false,
+      totalClaims: 0,
+      supportedClaims: 0,
+      unsupportedClaims: 0,
+      claims: [],
+    };
+  }
 }

@@ -3,7 +3,9 @@ import Database from 'better-sqlite3';
 import { env } from '../../config/env.js';
 import { extractEntityIds, extractShadowNumbers } from '../../ingest/chunkUtils.js';
 import { embedQuery } from './embedder.js';
-import { searchKnowledgeVectors } from './vectorStore.js';
+import { searchKnowledgeVectors, searchProjectVectors } from './vectorStore.js';
+import { rerankCandidates } from './reranker.js';
+import { getProjectsDb } from '../projects/projectStore.js';
 
 const RRF_K = 60;
 const EXACT_ID_BOOST = 0.02;
@@ -117,20 +119,106 @@ export function searchKnowledgeFts(
 }
 
 /**
- * Run hybrid search: LanceDB vector top-20 + quoted FTS5 top-20 + RRF + exact-ID boost.
+ * Query SQLite FTS5 project_chunks_fts for uploaded files scoped to a projectId.
+ */
+export function searchProjectFts(
+  projectId,
+  queryText,
+  { limit = 20, sourceType = null, startDate = null, endDate = null } = {},
+) {
+  const ftsMatch = buildSafeFtsQuery(queryText);
+  if (!ftsMatch) return [];
+
+  const db = getProjectsDb();
+  const whereClauses = ['project_chunks_fts MATCH ?', 'pc.project_id = ?'];
+  const params = [ftsMatch, projectId];
+
+  if (sourceType && VALID_SOURCE_TYPES.has(sourceType)) {
+    whereClauses.push('pc.source_type = ?');
+    params.push(sourceType);
+  }
+  if (startDate) {
+    whereClauses.push("pc.timestamp_utc != '' AND pc.timestamp_utc >= ?");
+    params.push(startDate);
+  }
+  if (endDate) {
+    whereClauses.push("pc.timestamp_utc != '' AND pc.timestamp_utc <= ?");
+    params.push(endDate);
+  }
+
+  params.push(limit);
+
+  const sql = `
+    SELECT
+      pc.chunk_id,
+      pc.source_type,
+      pc.filename,
+      pc.citation_tag,
+      pc.title,
+      pc.section,
+      pc.timestamp_utc,
+      pc.parent_email_id,
+      pc.entity_ids,
+      pc.text,
+      bm25(project_chunks_fts) AS bm25_score
+    FROM project_chunks_fts
+    JOIN project_chunks pc ON pc.id = project_chunks_fts.rowid
+    WHERE ${whereClauses.join(' AND ')}
+    ORDER BY bm25_score ASC
+    LIMIT ?
+  `;
+
+  const rows = db.prepare(sql).all(...params);
+  return rows.map((row, idx) => ({
+    chunk_id: row.chunk_id,
+    source_type: row.source_type,
+    filename: row.filename,
+    citation_tag: row.citation_tag,
+    title: row.title,
+    section: row.section,
+    timestamp_utc: row.timestamp_utc,
+    parent_email_id: row.parent_email_id,
+    entity_ids: row.entity_ids ? row.entity_ids.split(' ').filter(Boolean) : [],
+    text: row.text,
+    fts_rank: idx + 1,
+    bm25_score: row.bm25_score,
+  }));
+}
+
+/**
+ * Run hybrid search: LanceDB vector top-20 + quoted FTS5 top-20 + RRF + exact-ID boost + rerank.
  */
 export async function hybridSearch(
   query,
-  { topK = 10, sourceType = null, startDate = null, endDate = null } = {},
+  {
+    topK = 10,
+    projectId = 'mwi',
+    sourceType = null,
+    startDate = null,
+    endDate = null,
+    rerank = true,
+  } = {},
 ) {
   const filters = { limit: 20, sourceType, startDate, endDate };
 
-  const [queryVector, ftsHits] = await Promise.all([
-    embedQuery(query),
-    Promise.resolve(searchKnowledgeFts(query, filters)),
-  ]);
+  const queryVector = await embedQuery(query);
 
-  const vectorHits = await searchKnowledgeVectors(queryVector, filters);
+  let vectorHits = [];
+  let ftsHits = [];
+
+  if (projectId === 'mwi') {
+    const [mwiVec, projVec] = await Promise.all([
+      searchKnowledgeVectors(queryVector, filters),
+      searchProjectVectors('mwi', queryVector, filters),
+    ]);
+    vectorHits = [...mwiVec, ...projVec].map((h, idx) => ({ ...h, vector_rank: idx + 1 }));
+    const mwiFts = searchKnowledgeFts(query, filters);
+    const projFts = searchProjectFts('mwi', query, filters);
+    ftsHits = [...mwiFts, ...projFts].map((h, idx) => ({ ...h, fts_rank: idx + 1 }));
+  } else {
+    vectorHits = await searchProjectVectors(projectId, queryVector, filters);
+    ftsHits = searchProjectFts(projectId, query, filters);
+  }
 
   const fused = new Map();
 
@@ -182,7 +270,16 @@ export async function hybridSearch(
     }
   }
 
-  return Array.from(fused.values())
-    .sort((a, b) => b.rrf_score - a.rrf_score)
-    .slice(0, topK);
+  const rrfSorted = Array.from(fused.values()).sort((a, b) => b.rrf_score - a.rrf_score);
+
+  if (!rerank) {
+    return rrfSorted.slice(0, topK).map((c, idx) => ({
+      ...c,
+      rrf_rank: idx + 1,
+      rerank_rank: idx + 1,
+      reranked: false,
+    }));
+  }
+
+  return rerankCandidates(query, rrfSorted.slice(0, 20), { topK });
 }

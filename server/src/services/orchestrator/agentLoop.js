@@ -16,9 +16,46 @@ import { rewriteQuery } from './rewriter.js';
 import { packContext } from './contextPacker.js';
 import {
   GROUNDING_SYSTEM_PROMPT,
+  getGroundingPrompt,
   buildCitationRepairPrompt,
 } from '../verification/groundingPrompt.js';
-import { verifyGroundedAnswer } from '../verification/verifier.js';
+import { verifyGroundedAnswer, verifyClaimsSemantically } from '../verification/verifier.js';
+import {
+  getProjectSchemaSummary,
+  queryProjectDb,
+} from '../projects/projectSqlTool.js';
+
+const COMPLEX_QUERY_REGEX =
+  /\b(how many|count|total|sum|average|compare|timeline|all|list|conflict|mismatch|discrepancy|between|who approved|audit|sql|log|every|cross-check|difference)\b/i;
+
+/**
+ * Decide whether baseline + preflight evidence is sufficient for a 1-hop fast path,
+ * reserving the multi-iteration planner loop for complex multi-source investigations.
+ */
+function shouldUseFastPath({ query, preflightRes, rewritten, evidenceItems }) {
+  if (!evidenceItems || evidenceItems.length < 2) {
+    return { fast: false, reason: 'Insufficient baseline evidence for fast path' };
+  }
+  if (COMPLEX_QUERY_REGEX.test(query || '')) {
+    return { fast: false, reason: 'Query requires multi-hop, aggregation, or audit investigation' };
+  }
+  if ((rewritten?.sub_queries?.length || 1) > 1) {
+    return { fast: false, reason: 'Multi-part query decomposed into multiple sub-queries' };
+  }
+  const hasPreflightHit = (preflightRes?.results?.length || 0) > 0;
+  const hasStrongRerank = evidenceItems.some(
+    (item) => (item.rerank_score ?? 0) >= 0.75 || (item.exact_id_boost ?? 0) > 0,
+  );
+  if (hasPreflightHit || hasStrongRerank) {
+    return {
+      fast: true,
+      reason: hasPreflightHit
+        ? 'Direct entity preflight + baseline match'
+        : 'High-confidence reranked baseline match',
+    };
+  }
+  return { fast: false, reason: 'Needs iterative tool exploration' };
+}
 
 const MAX_ITERATIONS = 6;
 
@@ -149,17 +186,56 @@ function stableArgsKey(name, args) {
   return `${name}:${JSON.stringify(sorted)}`;
 }
 
-async function executeToolCall(name, args = {}) {
+const QUERY_PROJECT_DB_TOOL = {
+  name: 'query_project_db',
+  description:
+    'Execute a read-only SQLite SELECT/WITH query against the uploaded CSV/tabular tables in this project.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      sql: { type: Type.STRING, description: 'Single read-only SELECT or WITH query' },
+      limit: { type: Type.INTEGER, description: 'Max rows to return (default 25, max 100)' },
+      offset: { type: Type.INTEGER, description: 'Row offset for pagination' },
+    },
+    required: ['sql'],
+  },
+};
+
+function buildCustomWorkspaceConfig(projectId) {
+  const schemaSummary = getProjectSchemaSummary(projectId);
+  const declarations = [TOOL_DECLARATIONS[0]]; // search_knowledge
+  if (schemaSummary) {
+    declarations.push(QUERY_PROJECT_DB_TOOL);
+  }
+
+  const plannerPrompt = `You are Neo, an investigative RAG assistant working on a custom user project workspace.
+Available tools:
+1. search_knowledge — Hybrid vector + FTS5 + reranked search across all documents, logs, and CSVs uploaded to this project.
+${schemaSummary ? `2. query_project_db — Read-only SQLite SELECT/WITH over uploaded tabular/CSV files.\n\nDynamic Project SQL Schema:\n${schemaSummary}` : ''}
+
+Instructions:
+- Inspect the Step 1 baseline evidence below.
+- Call tools if you need additional details or exact SQL aggregations.
+- Do NOT repeat identical tool calls.
+- When you have sufficient evidence (or confirmed the answer is not in the uploaded files), respond briefly with "READY_TO_SYNTHESIZE" without calling any more tools.`;
+
+  return { declarations, plannerPrompt };
+}
+
+async function executeToolCall(name, args = {}, projectId = 'mwi') {
   switch (name) {
     case 'search_knowledge':
       return hybridSearch(args.query, {
         topK: args.topK ?? 8,
+        projectId,
         sourceType: args.source_type ?? null,
         startDate: args.start_date ?? null,
         endDate: args.end_date ?? null,
       });
     case 'query_enterprise_db':
       return queryEnterpriseDb(args);
+    case 'query_project_db':
+      return queryProjectDb(projectId, args);
     case 'search_logs':
       return searchLogs(args);
     case 'get_log_context':
@@ -198,9 +274,13 @@ function collectEvidenceFromResult(sourceName, result) {
     return items;
   }
 
-  if (sourceName === 'query_enterprise_db' && result.ok && Array.isArray(result.rows)) {
+  if ((sourceName === 'query_enterprise_db' || sourceName === 'query_project_db') && result.ok && Array.isArray(result.rows)) {
     result.rows.forEach((row, idx) => {
-      const cites = Array.isArray(row._citations) ? row._citations : [];
+      const cites = Array.isArray(row._citations)
+        ? row._citations
+        : Array.isArray(row._citation_tags)
+          ? row._citation_tags
+          : [];
       items.push({
         key: cites[0] ? `sql:${cites[0]}:${idx}` : `sql:row:${JSON.stringify(row).slice(0, 80)}`,
         type: 'sql',
@@ -371,28 +451,39 @@ Rules:
  */
 export async function runAgentTurn({
   query,
+  projectId = 'mwi',
   history = [],
-  synthesisSystemPrompt = GROUNDING_SYSTEM_PROMPT,
+  synthesisSystemPrompt = null,
   onStatus = null,
   onToken = null,
   abortSignal = null,
 }) {
+  const effectiveSynthesisPrompt = synthesisSystemPrompt || getGroundingPrompt(projectId);
   const emitStatus = (msg) => {
     if (onStatus) onStatus(msg);
   };
 
+  const isBuiltinMwi = projectId === 'mwi';
+  const customConfig = isBuiltinMwi ? null : buildCustomWorkspaceConfig(projectId);
+  const activeTools = isBuiltinMwi ? TOOL_DECLARATIONS : customConfig.declarations;
+  const activePlannerPrompt = isBuiltinMwi ? PLANNER_SYSTEM_PROMPT : customConfig.plannerPrompt;
+
   const trace = {
+    projectId,
     preflight: null,
     rewritten: null,
     tool_calls: [],
     iterations: 0,
+    routeMode: 'deep',
+    routeReason: '',
+    rerankStats: null,
   };
 
-  // Phase 1: Preflight regex ID fetch + Fast query rewrite in parallel
-  emitStatus('Analyzing query & pre-fetching entities...');
+  // Phase 1: Preflight regex ID fetch (MWI only) + Fast query rewrite in parallel
+  emitStatus('Analyzing query & pre-fetching context...');
   const [preflightRes, rewritten] = await Promise.all([
-    runPreflight(query),
-    rewriteQuery(query, history),
+    isBuiltinMwi ? runPreflight(query) : Promise.resolve({ detectedIds: {}, results: [] }),
+    rewriteQuery(query, history, { useGlossary: isBuiltinMwi }),
   ]);
   trace.preflight = preflightRes.detectedIds;
   trace.rewritten = rewritten;
@@ -421,19 +512,19 @@ export async function runAgentTurn({
   const baselineTasks = [];
 
   for (const subQ of (rewritten.sub_queries || [rewritten.rewritten_query]).slice(0, 2)) {
-    const key = stableArgsKey('search_knowledge', { query: subQ, topK: 8 });
+    const key = stableArgsKey('search_knowledge', { query: subQ, topK: 8, projectId });
     if (!seenCalls.has(key)) {
       seenCalls.add(key);
       baselineTasks.push(
-        hybridSearch(subQ, { topK: 8 }).then((res) => {
-          trace.tool_calls.push({ tool: 'search_knowledge', args: { query: subQ } });
+        hybridSearch(subQ, { topK: 8, projectId }).then((res) => {
+          trace.tool_calls.push({ tool: 'search_knowledge', args: { query: subQ, projectId } });
           return collectEvidenceFromResult('search_knowledge', res);
         }),
       );
     }
   }
 
-  for (const entId of (rewritten.detected_entities || []).slice(0, 3)) {
+  for (const entId of (isBuiltinMwi ? rewritten.detected_entities || [] : []).slice(0, 3)) {
     if (/^(?:EMP|CR|AG|PAY|TXN)-\d+$/i.test(entId)) {
       const key = stableArgsKey('get_entity_profile', { entity_id: entId });
       if (!seenCalls.has(key)) {
@@ -449,11 +540,32 @@ export async function runAgentTurn({
   }
 
   const baselineResults = await Promise.all(baselineTasks);
+  let rerankedHits = 0;
+  let promotedHits = 0;
   for (const list of baselineResults) {
+    for (const item of list) {
+      if (item.reranked) rerankedHits += 1;
+      if (item.reranked && item.rrf_rank && item.rerank_rank && item.rerank_rank < item.rrf_rank) {
+        promotedHits += 1;
+      }
+    }
     evidenceItems.push(...list);
   }
+  trace.rerankStats = {
+    rerankedHits,
+    promotedHits,
+  };
 
-  // Phase 3: Iterative Tool Loop (MAX_ITERATIONS = 6)
+  // Phase 3: Adaptive Router -> Fast Path (1-hop) vs Deep Investigation (up to MAX_ITERATIONS = 6)
+  const routeDecision = shouldUseFastPath({
+    query,
+    preflightRes,
+    rewritten,
+    evidenceItems,
+  });
+  trace.routeMode = routeDecision.fast ? 'fast' : 'deep';
+  trace.routeReason = routeDecision.reason;
+
   const baselinePreview = packContext(evidenceItems, { maxTokens: 2500 }).packedText;
   const contents = [
     {
@@ -466,15 +578,15 @@ export async function runAgentTurn({
     },
   ];
 
-  for (let iter = 1; iter <= MAX_ITERATIONS; iter += 1) {
+  for (let iter = 1; !routeDecision.fast && iter <= MAX_ITERATIONS; iter += 1) {
     if (abortSignal?.aborted) break;
     trace.iterations = iter;
 
     const plannerRes = await generateWithTools({
       model: env.LLM_REASONING_MODEL,
-      systemInstruction: PLANNER_SYSTEM_PROMPT,
+      systemInstruction: activePlannerPrompt,
       contents,
-      functionDeclarations: TOOL_DECLARATIONS,
+      functionDeclarations: activeTools,
       temperature: 0,
       abortSignal,
     });
@@ -503,7 +615,7 @@ export async function runAgentTurn({
         seenCalls.add(key);
         trace.tool_calls.push({ tool: fc.name, args: fc.args });
 
-        const rawResult = await executeToolCall(fc.name, fc.args);
+        const rawResult = await executeToolCall(fc.name, fc.args, projectId);
         const collected = collectEvidenceFromResult(fc.name, rawResult);
         evidenceItems.push(...collected);
 
@@ -547,7 +659,7 @@ export async function runAgentTurn({
 
   let answer = await streamAnswer({
     model: env.LLM_REASONING_MODEL,
-    systemInstruction: synthesisSystemPrompt,
+    systemInstruction: effectiveSynthesisPrompt,
     contents: synthesisContents,
     temperature: 0,
     onToken,
@@ -573,7 +685,7 @@ export async function runAgentTurn({
 
     const repairedText = await generateText({
       model: env.LLM_REASONING_MODEL,
-      systemInstruction: synthesisSystemPrompt,
+      systemInstruction: effectiveSynthesisPrompt,
       contents: [{ role: 'user', parts: [{ text: repairPrompt }] }],
       temperature: 0,
     });
@@ -586,6 +698,30 @@ export async function runAgentTurn({
         query,
         turnEvidenceCorpus: packed.turnEvidenceCorpus,
       });
+    }
+  }
+
+  // Phase 5b: Semantic Claim-Level Audit (non-blocking fallback)
+  emitStatus('Verifying claims against evidence...');
+  const claimAudit = await verifyClaimsSemantically({
+    answer,
+    turnEvidenceCorpus: packed.turnEvidenceCorpus,
+    abortSignal,
+  });
+
+  if (claimAudit.enabled) {
+    verification.claimAudit = claimAudit;
+    if (claimAudit.unsupportedClaims > 0) {
+      const penalty = Math.min(claimAudit.unsupportedClaims * 10, 20);
+      verification.groundingScore = Math.max(0, verification.groundingScore - penalty);
+      verification.unverifiedFlags.push(
+        ...claimAudit.claims
+          .filter((c) => !c.supported)
+          .map((c) => `Claim check: ${c.reason || c.claim.slice(0, 80)}`),
+      );
+      if (verification.groundingTier === 'HIGH' && verification.groundingScore < 85) {
+        verification.groundingTier = 'MODERATE';
+      }
     }
   }
 

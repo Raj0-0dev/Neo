@@ -4,11 +4,13 @@ import { z } from 'zod';
 import { Conversation } from '../models/Conversation.js';
 import { Message } from '../models/Message.js';
 import { runAgentTurn } from '../services/orchestrator/agentLoop.js';
+import { listProjectFiles } from '../services/projects/projectStore.js';
 
 const router = Router();
 
 const chatBodySchema = z.object({
   conversationId: z.string().optional(),
+  projectId: z.string().trim().min(1).max(64).optional().default('mwi'),
   message: z.string().trim().min(1, 'Message cannot be empty').max(4000),
 });
 
@@ -23,7 +25,7 @@ router.post('/', async (req, res) => {
     return res.status(400).json({ error: parsed.error.flatten().fieldErrors });
   }
 
-  const { conversationId, message } = parsed.data;
+  const { conversationId, projectId, message } = parsed.data;
   const abortController = new AbortController();
 
   res.on('close', () => {
@@ -44,7 +46,19 @@ router.post('/', async (req, res) => {
       }
     } else {
       const title = message.length > 72 ? `${message.slice(0, 69)}...` : message;
-      conversation = await Conversation.create({ title, lastMessageAt: new Date() });
+      conversation = await Conversation.create({
+        projectId,
+        title,
+        lastMessageAt: new Date(),
+      });
+    }
+
+    const activeProjectId = conversation.projectId || projectId || 'mwi';
+
+    if (activeProjectId !== 'mwi' && listProjectFiles(activeProjectId).length === 0) {
+      return res.status(400).json({
+        error: 'Please upload at least one file to this project before querying.',
+      });
     }
 
     const recentMessages = await Message.find({ conversationId: conversation._id })
@@ -65,6 +79,7 @@ router.post('/', async (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
     writeSseEvent(res, 'meta', {
@@ -75,6 +90,7 @@ router.post('/', async (req, res) => {
 
     const result = await runAgentTurn({
       query: message,
+      projectId: activeProjectId,
       history,
       abortSignal: abortController.signal,
       onStatus: (statusMsg) => {

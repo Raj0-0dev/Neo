@@ -1,6 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { Router } from 'express';
+import { env } from '../config/env.js';
 import { Message } from '../models/Message.js';
 import { Feedback } from '../models/Feedback.js';
+import { listProjects, getProjectsDb } from '../services/projects/projectStore.js';
 
 const router = Router();
 
@@ -27,6 +31,18 @@ router.get('/', async (_req, res, next) => {
             repairedCount: {
               $sum: { $cond: [{ $eq: ['$verification.repaired', true] }, 1, 0] },
             },
+            fastRouteCount: {
+              $sum: { $cond: [{ $eq: ['$trace.routeMode', 'fast'] }, 1, 0] },
+            },
+            deepRouteCount: {
+              $sum: { $cond: [{ $eq: ['$trace.routeMode', 'deep'] }, 1, 0] },
+            },
+            claimAuditCount: {
+              $sum: { $cond: [{ $eq: ['$verification.claimAudit.enabled', true] }, 1, 0] },
+            },
+            totalClaims: { $sum: { $ifNull: ['$verification.claimAudit.totalClaims', 0] } },
+            supportedClaims: { $sum: { $ifNull: ['$verification.claimAudit.supportedClaims', 0] } },
+            unsupportedClaims: { $sum: { $ifNull: ['$verification.claimAudit.unsupportedClaims', 0] } },
           },
         },
       ]),
@@ -83,6 +99,29 @@ router.get('/', async (_req, res, next) => {
         ? Number(((flaggedCount / stats.totalQueries) * 100).toFixed(1))
         : 0;
 
+    const totalClaims = stats.totalClaims || 0;
+    const supportedClaims = stats.supportedClaims || 0;
+    const claimAccuracyPct =
+      totalClaims > 0 ? Number(((supportedClaims / totalClaims) * 100).toFixed(1)) : 100;
+
+    // Workspace & index inventory
+    const projects = listProjects();
+    const pdb = getProjectsDb();
+    const uploadedChunkCount =
+      pdb.prepare('SELECT COUNT(*) AS cnt FROM project_chunks').get()?.cnt ?? 0;
+    const uploadedFileCount =
+      pdb.prepare('SELECT COUNT(*) AS cnt FROM project_files').get()?.cnt ?? 0;
+
+    let evalSnapshot = null;
+    const lastEvalPath = path.join(env.DATA_STORE_DIR, 'last_eval.json');
+    if (fs.existsSync(lastEvalPath)) {
+      try {
+        evalSnapshot = JSON.parse(fs.readFileSync(lastEvalPath, 'utf8'));
+      } catch {
+        evalSnapshot = null;
+      }
+    }
+
     res.json({
       totalQueries: stats.totalQueries,
       avgGroundingScore: Number((stats.avgGroundingScore || 0).toFixed(1)),
@@ -94,6 +133,23 @@ router.get('/', async (_req, res, next) => {
       },
       repairedCount: stats.repairedCount,
       flaggedHallucinationRate,
+      routing: {
+        fast: stats.fastRouteCount || 0,
+        deep: stats.deepRouteCount || 0,
+      },
+      claimAudit: {
+        auditedResponses: stats.claimAuditCount || 0,
+        totalClaims,
+        supportedClaims,
+        unsupportedClaims: stats.unsupportedClaims || 0,
+        claimAccuracyPct,
+      },
+      knowledgeIndex: {
+        projectCount: projects.length,
+        uploadedFileCount,
+        uploadedChunkCount,
+      },
+      evalSnapshot,
       feedback: fb,
       recentFlagged: recentFlagged.map((m) => ({
         messageId: m._id,

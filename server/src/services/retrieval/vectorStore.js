@@ -100,3 +100,99 @@ export async function searchKnowledgeVectors(
     vector_distance: row._distance ?? null,
   }));
 }
+
+function projectTableName(projectId) {
+  const safe = String(projectId || 'mwi').replace(/[^a-zA-Z0-9_]/g, '_');
+  return `project_${safe}_chunks`;
+}
+
+function toLanceRecords(chunks, vectors) {
+  return chunks.map((c, idx) => ({
+    chunk_id: c.chunk_id,
+    source_type: c.source_type || 'document',
+    filename: c.filename,
+    citation_tag: c.citation_tag,
+    title: c.title || '',
+    section: c.section || '',
+    timestamp_utc: c.timestamp_utc || '',
+    parent_email_id: c.parent_email_id || '',
+    entity_ids: (c.entity_ids || []).join(' '),
+    text: c.text,
+    vector: vectors[idx],
+  }));
+}
+
+export async function upsertProjectVectors(projectId, chunks, vectors) {
+  if (!chunks || chunks.length === 0) return 0;
+  if (chunks.length !== vectors.length) {
+    throw new Error(`Vector count (${vectors.length}) does not match chunk count (${chunks.length})`);
+  }
+
+  const db = await getLanceConnection();
+  const tableName = projectTableName(projectId);
+  const records = toLanceRecords(chunks, vectors);
+  const existingTables = await db.tableNames();
+
+  if (existingTables.includes(tableName)) {
+    const table = await db.openTable(tableName);
+    await table.add(records);
+  } else {
+    await db.createTable(tableName, records, { mode: 'overwrite' });
+  }
+  return records.length;
+}
+
+export async function deleteProjectFileVectors(projectId, filename) {
+  const db = await getLanceConnection();
+  const tableName = projectTableName(projectId);
+  const existingTables = await db.tableNames();
+  if (!existingTables.includes(tableName)) return;
+
+  const table = await db.openTable(tableName);
+  const escaped = String(filename).replace(/'/g, "''");
+  await table.delete(`filename = '${escaped}'`);
+}
+
+export async function dropProjectVectors(projectId) {
+  const db = await getLanceConnection();
+  const tableName = projectTableName(projectId);
+  const existingTables = await db.tableNames();
+  if (existingTables.includes(tableName)) {
+    await db.dropTable(tableName);
+  }
+}
+
+export async function searchProjectVectors(
+  projectId,
+  queryVector,
+  { limit = 20, sourceType = null, startDate = null, endDate = null } = {},
+) {
+  const db = await getLanceConnection();
+  const tableName = projectTableName(projectId);
+  const existingTables = await db.tableNames();
+  if (!existingTables.includes(tableName)) return [];
+
+  const table = await db.openTable(tableName);
+  let query = table.vectorSearch(queryVector).limit(limit);
+
+  const filterClause = buildLanceFilter({ sourceType, startDate, endDate });
+  if (filterClause) {
+    query = query.where(filterClause);
+  }
+
+  const rows = await query.toArray();
+  return rows.map((row, idx) => ({
+    chunk_id: row.chunk_id,
+    source_type: row.source_type,
+    filename: row.filename,
+    citation_tag: row.citation_tag,
+    title: row.title,
+    section: row.section,
+    timestamp_utc: row.timestamp_utc,
+    parent_email_id: row.parent_email_id,
+    entity_ids: row.entity_ids ? row.entity_ids.split(' ').filter(Boolean) : [],
+    text: row.text,
+    vector_rank: idx + 1,
+    vector_distance: row._distance ?? null,
+  }));
+}

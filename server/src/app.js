@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -11,10 +12,10 @@ import healthRouter from './routes/health.js';
 import chatRouter from './routes/chat.js';
 import conversationsRouter from './routes/conversations.js';
 import evidenceRouter from './routes/evidence.js';
-import feedbackRouter from './routes/feedback.js';
-import monitorRouter from './routes/monitor.js';
+import projectsRouter from './routes/projects.js';
 
 export const app = express();
+app.set('trust proxy', 1);
 
 app.use(helmet());
 app.use(
@@ -23,6 +24,8 @@ app.use(
     credentials: true,
   }),
 );
+// Allow larger base64 file payloads on /api/projects before the global 1mb JSON limit
+app.use('/api/projects', express.json({ limit: '25mb' }), projectsRouter);
 app.use(express.json({ limit: '1mb' }));
 
 const chatLimiter = rateLimit({
@@ -37,8 +40,17 @@ app.use('/api/health', healthRouter);
 app.use('/api/chat', chatLimiter, chatRouter);
 app.use('/api/conversations', conversationsRouter);
 app.use('/api/evidence', evidenceRouter);
-app.use('/api/feedback', feedbackRouter);
-app.use('/api/monitor', monitorRouter);
+
+if (env.NODE_ENV === 'production') {
+  const clientDistDir = path.join(env.REPO_ROOT, 'client', 'dist');
+  if (fs.existsSync(clientDistDir)) {
+    app.use(express.static(clientDistDir));
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api/')) return next();
+      return res.sendFile(path.join(clientDistDir, 'index.html'));
+    });
+  }
+}
 
 app.use((err, _req, res, _next) => {
   console.error('[server] Unhandled error:', err);

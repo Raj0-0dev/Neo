@@ -2,6 +2,12 @@ import mongoose from 'mongoose';
 
 const conversationSchema = new mongoose.Schema(
   {
+    projectId: {
+      type: String,
+      required: true,
+      default: 'mwi',
+      index: true,
+    },
     title: {
       type: String,
       required: true,

@@ -5,6 +5,7 @@ import { env } from '../config/env.js';
 import { getEnterpriseDb } from '../config/sqlite.js';
 import { getLogContext } from '../services/tools/logTool.js';
 import { getDocPage, getThread } from '../services/tools/bundleTools.js';
+import { getProjectsDb } from '../services/projects/projectStore.js';
 
 const router = Router();
 
@@ -37,7 +38,26 @@ router.get('/', (req, res) => {
     const docRes = getDocPage({ filename, page });
 
     if (!docRes.ok) {
-      return res.status(404).json(docRes);
+      const pdb = getProjectsDb();
+      let rows = pdb
+        .prepare('SELECT chunk_id, filename, citation_tag, title, section, text FROM project_chunks WHERE filename = ? ORDER BY id ASC')
+        .all(filename);
+      if (fragment && rows.length > 0) {
+        const targetTag = `[DOC: ${filename}#${fragment}]`;
+        const exact = rows.filter((c) => c.citation_tag === targetTag);
+        if (exact.length > 0) rows = exact;
+      }
+      if (rows.length === 0) {
+        return res.status(404).json(docRes);
+      }
+      return res.json({
+        ok: true,
+        type: 'DOC',
+        ref,
+        filename,
+        page,
+        chunks: rows,
+      });
     }
 
     let chunks = docRes.chunks;

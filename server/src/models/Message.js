@@ -14,6 +14,7 @@ const verificationSchema = new mongoose.Schema(
     unverifiedFlags: { type: [String], default: [] },
     repaired: { type: Boolean, default: false },
     durationMs: { type: Number, default: 0 },
+    claimAudit: { type: mongoose.Schema.Types.Mixed, default: null },
   },
   { _id: false },
 );

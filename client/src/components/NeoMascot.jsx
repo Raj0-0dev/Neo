@@ -10,7 +10,7 @@ export default function NeoMascot({
   statusText = '',
   size = 'lg', // 'lg' | 'sm'
   showBubble = true,
-  theme = 'light',
+  theme = 'dark',
 }) {
   const [isAsleep, setIsAsleep] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
@@ -32,7 +32,7 @@ export default function NeoMascot({
     if (activeState === 'speaking') return 'Aha!! Putting the verified proof together!';
     if (activeState === 'typing') return 'Yay!! Ask away — I’m ready!';
     if (activeState === 'sleepy') return 'Ask me something fast before I fall asleep!!';
-    return 'Hello! I’m Neo — ask me anything about MWI!';
+    return 'Hello! I’m Neo — ask me anything!';
   }, [activeState, statusText]);
 
   const width = size === 'sm' ? 48 : 118;

@@ -6,9 +6,18 @@ import { Feedback } from '../models/Feedback.js';
 
 const router = Router();
 
-router.get('/', async (_req, res, next) => {
+router.get('/', async (req, res, next) => {
   try {
-    const conversations = await Conversation.find()
+    const projectId = typeof req.query.projectId === 'string' && req.query.projectId.trim()
+      ? req.query.projectId.trim()
+      : null;
+    const filter = projectId
+      ? projectId === 'mwi'
+        ? { $or: [{ projectId: 'mwi' }, { projectId: { $exists: false } }] }
+        : { projectId }
+      : {};
+
+    const conversations = await Conversation.find(filter)
       .sort({ lastMessageAt: -1, updatedAt: -1 })
       .limit(50)
       .lean();

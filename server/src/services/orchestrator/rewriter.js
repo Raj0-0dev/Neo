@@ -46,14 +46,14 @@ Rules:
 /**
  * Rewrite a user query using the fast model, last 2-3 turns, and glossary.json.
  */
-export async function rewriteQuery(query, history = []) {
+export async function rewriteQuery(query, history = [], { useGlossary = true } = {}) {
   const recentTurns = (history || [])
     .slice(-6)
     .map((m) => `${m.role.toUpperCase()}: ${(m.content || '').slice(0, 400)}`)
     .join('\n');
 
   const combinedText = `${recentTurns}\n${query}`;
-  const glossaryMatches = findMatchingGlossaryEntries(combinedText);
+  const glossaryMatches = useGlossary ? findMatchingGlossaryEntries(combinedText) : [];
   const glossaryContext = glossaryMatches
     .map((g) => `- ${g.raw_term}: ${g.definition}`)
     .join('\n');

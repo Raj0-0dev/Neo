@@ -35,6 +35,17 @@ function parseSseFrames(buffer) {
  * Hook managing conversation list, message history, SSE streaming, and AbortController.
  */
 export function useSSEChat() {
+  const [projects, setProjects] = useState([
+    { id: 'mwi', name: 'MWI Enterprise Investigation', is_default: true, uploaded_file_count: 0 },
+  ]);
+  const [activeProjectId, setActiveProjectId] = useState(() => {
+    try {
+      return localStorage.getItem('neo-project-id') || 'mwi';
+    } catch {
+      return 'mwi';
+    }
+  });
+  const [projectFiles, setProjectFiles] = useState([]);
   const [conversations, setConversations] = useState([]);
   const [activeConversationId, setActiveConversationId] = useState(null);
   const [messages, setMessages] = useState([]);
@@ -43,20 +54,146 @@ export function useSSEChat() {
   const [error, setError] = useState(null);
   const abortRef = useRef(null);
 
-  const loadConversations = useCallback(async () => {
+  const loadProjects = useCallback(async () => {
     try {
-      const res = await fetch('/api/conversations');
+      const res = await fetch('/api/projects');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.projects) && data.projects.length > 0) {
+        setProjects(data.projects);
+        setActiveProjectId((curr) =>
+          data.projects.some((p) => p.id === curr) ? curr : 'mwi',
+        );
+      }
+    } catch {
+      // Non-fatal on initial load
+    }
+  }, []);
+
+  const loadProjectFiles = useCallback(async (projectId) => {
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/files`);
+      if (!res.ok) {
+        setProjectFiles([]);
+        return;
+      }
+      const data = await res.json();
+      setProjectFiles(data.files || []);
+    } catch {
+      setProjectFiles([]);
+    }
+  }, []);
+
+  const loadConversations = useCallback(async (projectId = activeProjectId) => {
+    try {
+      const res = await fetch(`/api/conversations?projectId=${encodeURIComponent(projectId)}`);
       if (!res.ok) return;
       const data = await res.json();
       setConversations(data.conversations || []);
     } catch {
       // Non-fatal on initial load
     }
-  }, []);
+  }, [activeProjectId]);
 
   useEffect(() => {
-    loadConversations();
-  }, [loadConversations]);
+    loadProjects();
+  }, [loadProjects]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('neo-project-id', activeProjectId);
+    } catch {
+      // Ignore storage errors
+    }
+    loadConversations(activeProjectId);
+    loadProjectFiles(activeProjectId);
+  }, [activeProjectId, loadConversations, loadProjectFiles]);
+
+  const selectProject = useCallback((projectId) => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+      setIsStreaming(false);
+    }
+    setActiveProjectId(projectId);
+    setActiveConversationId(null);
+    setMessages([]);
+    setError(null);
+  }, []);
+
+  const createProject = useCallback(
+    async ({ name, description = '' }) => {
+      const res = await fetch('/api/projects', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, description }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(
+          typeof data.error === 'string' ? data.error : 'Failed to create project',
+        );
+      }
+      await loadProjects();
+      selectProject(data.project.id);
+      return data.project;
+    },
+    [loadProjects, selectProject],
+  );
+
+  const deleteProject = useCallback(
+    async (projectId) => {
+      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`, {
+        method: 'DELETE',
+      });
+      if (!res.ok) return;
+      await loadProjects();
+      if (activeProjectId === projectId) {
+        selectProject('mwi');
+      }
+    },
+    [activeProjectId, loadProjects, selectProject],
+  );
+
+  const uploadProjectFiles = useCallback(
+    async (files) => {
+      const res = await fetch(
+        `/api/projects/${encodeURIComponent(activeProjectId)}/files`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ files }),
+        },
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to upload files');
+      }
+      setProjectFiles(data.files || []);
+      await loadProjects();
+      return data;
+    },
+    [activeProjectId, loadProjects],
+  );
+
+  const deleteProjectFile = useCallback(
+    async (fileId) => {
+      const res = await fetch(
+        `/api/projects/${encodeURIComponent(activeProjectId)}/files/${encodeURIComponent(fileId)}`,
+        { method: 'DELETE' },
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        await loadProjectFiles(activeProjectId);
+        await loadProjects();
+        if (res.status === 404) return;
+        throw new Error(data.error || 'Failed to delete file');
+      }
+      setProjectFiles(data.files || []);
+      await loadProjects();
+    },
+    [activeProjectId, loadProjectFiles, loadProjects],
+  );
 
   const selectConversation = useCallback(async (id) => {
     if (abortRef.current) {
@@ -145,6 +282,7 @@ export function useSSEChat() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             conversationId: activeConversationId || undefined,
+            projectId: activeProjectId,
             message: trimmed,
           }),
           signal: controller.signal,
@@ -213,6 +351,7 @@ export function useSSEChat() {
                     ...m,
                     content: m.content || `Error: ${err.message}`,
                     isStreaming: false,
+                    isError: true,
                   }
                 : m,
             ),
@@ -224,8 +363,23 @@ export function useSSEChat() {
         setStatusText('');
       }
     },
-    [activeConversationId, isStreaming, loadConversations],
+    [activeConversationId, activeProjectId, isStreaming, loadConversations],
   );
+
+  const retryLastQuery = useCallback(() => {
+    if (isStreaming) return;
+    const lastUserIdx = [...messages].reverse().findIndex((m) => m.role === 'user');
+    if (lastUserIdx === -1) return;
+    const actualUserIdx = messages.length - 1 - lastUserIdx;
+    const queryText = messages[actualUserIdx]?.content;
+    if (!queryText) return;
+
+    setError(null);
+    setMessages((prev) => prev.slice(0, actualUserIdx));
+    setTimeout(() => {
+      sendMessage(queryText);
+    }, 0);
+  }, [isStreaming, messages, sendMessage]);
 
   const updateMessageFeedback = useCallback((messageId, feedback) => {
     setMessages((prev) =>
@@ -234,6 +388,14 @@ export function useSSEChat() {
   }, []);
 
   return {
+    projects,
+    activeProjectId,
+    projectFiles,
+    selectProject,
+    createProject,
+    deleteProject,
+    uploadProjectFiles,
+    deleteProjectFile,
     conversations,
     activeConversationId,
     messages,
@@ -241,10 +403,10 @@ export function useSSEChat() {
     statusText,
     error,
     sendMessage,
+    retryLastQuery,
     stopStreaming,
     selectConversation,
     startNewChat,
     deleteConversation,
-    updateMessageFeedback,
   };
 }

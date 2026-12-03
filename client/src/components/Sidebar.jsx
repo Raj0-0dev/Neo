@@ -1,15 +1,59 @@
-import { Plus, MessageSquare, Trash2, Compass, Activity, Sun, Moon } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  Plus,
+  MessageSquare,
+  Trash2,
+  Compass,
+  FolderKanban,
+  Upload,
+  FolderPlus,
+  ChevronDown,
+  Check,
+} from 'lucide-react';
 
 export default function Sidebar({
+  projects = [],
+  activeProjectId = 'mwi',
+  projectFilesCount = 0,
+  onSelectProject,
+  onCreateProject,
+  onOpenFiles,
   conversations,
   activeConversationId,
   onSelect,
   onNewChat,
   onDelete,
-  onOpenMonitor,
-  theme = 'light',
-  onToggleTheme,
 }) {
+  const [creatingProj, setCreatingProj] = useState(false);
+  const [newProjName, setNewProjName] = useState('');
+  const [projBusy, setProjBusy] = useState(false);
+  const [dropdownOpen, setDropdownOpen] = useState(false);
+  const dropdownRef = useRef(null);
+
+  useEffect(() => {
+    const handleOutside = (e) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(e.target)) {
+        setDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, []);
+
+  const activeProject = projects.find((p) => p.id === activeProjectId) || projects[0];
+
+  const handleCreateSubmit = async (e) => {
+    e.preventDefault();
+    if (!newProjName.trim() || projBusy) return;
+    setProjBusy(true);
+    try {
+      await onCreateProject({ name: newProjName.trim() });
+      setNewProjName('');
+      setCreatingProj(false);
+    } finally {
+      setProjBusy(false);
+    }
+  };
   return (
     <aside className="w-60 shrink-0 border-r border-zinc-300/90 dark:border-[#2D2924] bg-[#E8E6E0] dark:bg-[#1A1815] flex flex-col h-screen transition-colors">
       <div className="p-4 border-b border-zinc-300/80 dark:border-[#2D2924]">
@@ -27,23 +71,116 @@ export default function Sidebar({
               </p>
             </div>
           </div>
+        </div>
 
-          {onToggleTheme && (
+        {/* Project Workspace Switcher */}
+        <div className="mt-4 pt-3 border-t border-zinc-300/70 dark:border-[#2D2924] space-y-2">
+          <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+            <span className="flex items-center gap-1">
+              <FolderKanban className="w-3.5 h-3.5" />
+              Project
+            </span>
             <button
               type="button"
-              onClick={onToggleTheme}
-              title={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
-              className="p-2 rounded-xl border border-zinc-300 dark:border-zinc-800 bg-white dark:bg-[#171A1F] text-zinc-700 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-white hover:border-zinc-400 dark:hover:border-zinc-700 shadow-2xs transition cursor-pointer"
+              onClick={() => setCreatingProj((v) => !v)}
+              title="Create new RAG project"
+              className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 hover:underline normal-case font-medium cursor-pointer"
             >
-              {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4 text-amber-400" />}
+              <FolderPlus className="w-3 h-3" />
+              New
             </button>
+          </div>
+
+          <div className="relative" ref={dropdownRef}>
+            <button
+              type="button"
+              onClick={() => setDropdownOpen((v) => !v)}
+              className={`w-full flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs font-medium transition cursor-pointer ${
+                dropdownOpen
+                  ? 'border-amber-500/70 bg-[#131210] text-zinc-100 shadow-sm'
+                  : 'border-[#302C26] bg-[#131210] hover:border-[#4A433A] text-zinc-100'
+              }`}
+            >
+              <span className="truncate">{activeProject?.name || 'Select project'}</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 shrink-0 text-zinc-400 transition-transform ${
+                  dropdownOpen ? 'rotate-180 text-amber-400' : ''
+                }`}
+              />
+            </button>
+
+            {dropdownOpen && (
+              <div className="absolute left-0 right-0 mt-1.5 z-40 rounded-xl border border-[#3D3730] bg-[#1F1D19] shadow-2xl py-1 max-h-56 overflow-y-auto">
+                {projects.map((p) => {
+                  const isSelected = p.id === activeProjectId;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => {
+                        onSelectProject?.(p.id);
+                        setDropdownOpen(false);
+                      }}
+                      className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-xs text-left transition cursor-pointer ${
+                        isSelected
+                          ? 'bg-amber-500/15 text-amber-300 font-medium'
+                          : 'text-zinc-300 hover:bg-[#2A2621] hover:text-zinc-100'
+                      }`}
+                    >
+                      <span className="truncate">{p.name}</span>
+                      <span className="flex items-center gap-1.5 shrink-0">
+                        {p.is_default && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#2A2621] text-zinc-400 border border-[#3D3730]">
+                            Default
+                          </span>
+                        )}
+                        {isSelected && <Check className="w-3.5 h-3.5 text-amber-400" />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {creatingProj && (
+            <form onSubmit={handleCreateSubmit} className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={newProjName}
+                onChange={(e) => setNewProjName(e.target.value)}
+                placeholder="Project name..."
+                className="flex-1 min-w-0 rounded-lg border border-zinc-300 dark:border-[#302C26] bg-white dark:bg-[#131210] px-2 py-1 text-xs text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-amber-500"
+              />
+              <button
+                type="submit"
+                disabled={projBusy || !newProjName.trim()}
+                className="px-2 py-1 rounded-lg bg-amber-600 text-white text-xs font-medium hover:bg-amber-700 disabled:opacity-50 cursor-pointer"
+              >
+                Add
+              </button>
+            </form>
           )}
+
+          <button
+            type="button"
+            onClick={onOpenFiles}
+            className="w-full flex items-center justify-between rounded-lg border border-zinc-300/80 dark:border-[#302C26] bg-white/80 dark:bg-[#131210] hover:bg-white dark:hover:bg-[#1F1D19] px-2.5 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 transition cursor-pointer"
+          >
+            <span className="flex items-center gap-1.5">
+              <Upload className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+              Project Files
+            </span>
+            <span className="font-mono text-[11px] px-1.5 py-0.2 rounded bg-zinc-200/80 dark:bg-[#27241F] text-zinc-700 dark:text-zinc-300">
+              {projectFilesCount}
+            </span>
+          </button>
         </div>
 
         <button
           type="button"
           onClick={onNewChat}
-          className="mt-4 w-full flex items-center justify-center gap-2 rounded-xl bg-zinc-950 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-950 text-sm font-medium py-2.5 px-3 transition cursor-pointer shadow-sm"
+          className="mt-3.5 w-full flex items-center justify-center gap-2 rounded-xl bg-zinc-950 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-950 text-sm font-medium py-2.5 px-3 transition cursor-pointer shadow-sm"
         >
           <Plus className="w-4 h-4" />
           New Investigation
@@ -95,18 +232,9 @@ export default function Sidebar({
         )}
       </div>
 
-      {onOpenMonitor && (
-        <div className="p-3 border-t border-zinc-300/80 dark:border-zinc-800/80">
-          <button
-            type="button"
-            onClick={onOpenMonitor}
-            className="w-full flex items-center justify-center gap-2 rounded-xl border border-zinc-300 dark:border-zinc-800 bg-white dark:bg-[#171A1F] hover:bg-zinc-50 dark:hover:bg-zinc-800/80 hover:border-zinc-400 dark:hover:border-zinc-700 text-zinc-800 dark:text-zinc-200 text-xs font-medium py-2.5 px-3 shadow-2xs transition cursor-pointer"
-          >
-            <Activity className="w-4 h-4 text-amber-700 dark:text-amber-400" />
-            RAG Monitor
-          </button>
-        </div>
-      )}
+      <div className="px-4 py-3 border-t border-[#2D2924] text-center text-[11px] text-zinc-400">
+        Built with ❤️ by <span className="font-medium text-zinc-200">Harsh Rajput</span>
+      </div>
     </aside>
   );
 }

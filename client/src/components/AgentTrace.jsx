@@ -17,6 +17,11 @@ function formatAbstractAction(tc) {
         label: 'Enterprise Data Lookup',
         detail: 'Cross-referenced structured records & aggregations',
       };
+    case 'query_project_db':
+      return {
+        label: 'Project SQL Lookup',
+        detail: 'Queried uploaded tabular/CSV dataset',
+      };
     case 'search_logs':
       return {
         label: 'Telemetry & Log Scan',
@@ -72,9 +77,28 @@ export default function AgentTrace({ trace, verification }) {
 
   const rewritten = trace.rewritten || {};
   const toolCalls = trace.tool_calls || [];
+  const routeMode = trace.routeMode || 'deep';
+  const rerankStats = trace.rerankStats;
 
   return (
     <div className="mt-3 rounded-2xl border border-zinc-200 dark:border-[#302C26] bg-[#FAF9F6] dark:bg-[#131210] p-4 space-y-3.5 text-xs">
+      <div className="flex flex-wrap items-center gap-2 pb-2 border-b border-zinc-200/80 dark:border-[#2D2924]">
+        <span
+          className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+            routeMode === 'fast'
+              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+              : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+          }`}
+        >
+          {routeMode === 'fast' ? 'Fast Path (1-hop)' : `Deep Investigation (${trace.iterations || 1} iter)`}
+        </span>
+        {rerankStats?.rerankedHits > 0 && (
+          <span className="px-2 py-0.5 rounded-full text-[11px] bg-zinc-200/70 dark:bg-[#27241F] text-zinc-700 dark:text-zinc-300">
+            Reranked {rerankStats.rerankedHits} hits
+            {rerankStats.promotedHits > 0 ? ` (${rerankStats.promotedHits} promoted)` : ''}
+          </span>
+        )}
+      </div>
       {/* 1. Preflight */}
       <div className="flex items-start gap-2.5">
         <div className="mt-0.5 p-1.5 rounded-lg bg-amber-500/15 text-amber-700 dark:text-amber-300">
