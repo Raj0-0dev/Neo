@@ -201,8 +201,8 @@ const QUERY_PROJECT_DB_TOOL = {
   },
 };
 
-function buildCustomWorkspaceConfig(projectId) {
-  const schemaSummary = getProjectSchemaSummary(projectId);
+async function buildCustomWorkspaceConfig(projectId) {
+  const schemaSummary = await getProjectSchemaSummary(projectId);
   const declarations = [TOOL_DECLARATIONS[0]]; // search_knowledge
   if (schemaSummary) {
     declarations.push(QUERY_PROJECT_DB_TOOL);
@@ -464,7 +464,7 @@ export async function runAgentTurn({
   };
 
   const isBuiltinMwi = projectId === 'mwi';
-  const customConfig = isBuiltinMwi ? null : buildCustomWorkspaceConfig(projectId);
+  const customConfig = isBuiltinMwi ? null : await buildCustomWorkspaceConfig(projectId);
   const activeTools = isBuiltinMwi ? TOOL_DECLARATIONS : customConfig.declarations;
   const activePlannerPrompt = isBuiltinMwi ? PLANNER_SYSTEM_PROMPT : customConfig.plannerPrompt;
 

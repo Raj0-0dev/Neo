@@ -1,11 +1,13 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { env } from '../../config/env.js';
+import { connectMongo } from '../../config/mongo.js';
+import { KnowledgeChunk } from '../../models/KnowledgeChunk.js';
 import { extractEntityIds, extractShadowNumbers } from '../../ingest/chunkUtils.js';
 import { embedQuery } from './embedder.js';
 import { searchKnowledgeVectors, searchProjectVectors } from './vectorStore.js';
 import { rerankCandidates } from './reranker.js';
-import { getProjectsDb } from '../projects/projectStore.js';
 
 const RRF_K = 60;
 const EXACT_ID_BOOST = 0.02;
@@ -20,6 +22,7 @@ let analyticsDb = null;
 function getAnalyticsReadDb() {
   if (analyticsDb) return analyticsDb;
   const dbPath = path.join(env.DATA_STORE_DIR, 'analytics_logs.db');
+  if (!fs.existsSync(dbPath)) return null;
   analyticsDb = new Database(dbPath, { readonly: true, fileMustExist: true });
   analyticsDb.pragma('query_only = ON');
   return analyticsDb;
@@ -63,6 +66,7 @@ export function searchKnowledgeFts(
   if (!ftsMatch) return [];
 
   const db = getAnalyticsReadDb();
+  if (!db) return [];
   const whereClauses = ['knowledge_fts MATCH ?'];
   const params = [ftsMatch];
 
@@ -119,74 +123,96 @@ export function searchKnowledgeFts(
 }
 
 /**
- * Query SQLite FTS5 project_chunks_fts for uploaded files scoped to a projectId.
+ * Query MongoDB text index + exact entity_ids for chunks scoped to a projectId.
  */
-export function searchProjectFts(
+export async function searchProjectFts(
   projectId,
   queryText,
   { limit = 20, sourceType = null, startDate = null, endDate = null } = {},
 ) {
-  const ftsMatch = buildSafeFtsQuery(queryText);
-  if (!ftsMatch) return [];
+  if (!queryText || typeof queryText !== 'string') return [];
+  await connectMongo();
 
-  const db = getProjectsDb();
-  const whereClauses = ['project_chunks_fts MATCH ?', 'pc.project_id = ?'];
-  const params = [ftsMatch, projectId];
-
+  const baseFilter = { projectId };
   if (sourceType && VALID_SOURCE_TYPES.has(sourceType)) {
-    whereClauses.push('pc.source_type = ?');
-    params.push(sourceType);
+    baseFilter.source_type = sourceType;
   }
   if (startDate) {
-    whereClauses.push("pc.timestamp_utc != '' AND pc.timestamp_utc >= ?");
-    params.push(startDate);
+    baseFilter.timestamp_utc = { ...(baseFilter.timestamp_utc || {}), $gte: startDate };
   }
   if (endDate) {
-    whereClauses.push("pc.timestamp_utc != '' AND pc.timestamp_utc <= ?");
-    params.push(endDate);
+    baseFilter.timestamp_utc = { ...(baseFilter.timestamp_utc || {}), $lte: endDate };
   }
 
-  params.push(limit);
+  const queryIds = extractEntityIds(queryText);
+  const shadowNums = extractShadowNumbers(queryText);
+  const cleanText = [queryText, ...shadowNums].join(' ').trim();
 
-  const sql = `
-    SELECT
-      pc.chunk_id,
-      pc.source_type,
-      pc.filename,
-      pc.citation_tag,
-      pc.title,
-      pc.section,
-      pc.timestamp_utc,
-      pc.parent_email_id,
-      pc.entity_ids,
-      pc.text,
-      bm25(project_chunks_fts) AS bm25_score
-    FROM project_chunks_fts
-    JOIN project_chunks pc ON pc.id = project_chunks_fts.rowid
-    WHERE ${whereClauses.join(' AND ')}
-    ORDER BY bm25_score ASC
-    LIMIT ?
-  `;
+  const tasks = [];
 
-  const rows = db.prepare(sql).all(...params);
-  return rows.map((row, idx) => ({
-    chunk_id: row.chunk_id,
-    source_type: row.source_type,
-    filename: row.filename,
-    citation_tag: row.citation_tag,
-    title: row.title,
-    section: row.section,
-    timestamp_utc: row.timestamp_utc,
-    parent_email_id: row.parent_email_id,
-    entity_ids: row.entity_ids ? row.entity_ids.split(' ').filter(Boolean) : [],
-    text: row.text,
-    fts_rank: idx + 1,
-    bm25_score: row.bm25_score,
-  }));
+  if (queryIds.length > 0) {
+    tasks.push(
+      KnowledgeChunk.find({
+        ...baseFilter,
+        entity_ids: { $in: queryIds },
+      })
+        .select('-vector')
+        .limit(limit)
+        .lean(),
+    );
+  } else {
+    tasks.push(Promise.resolve([]));
+  }
+
+  if (cleanText.length >= 2) {
+    tasks.push(
+      KnowledgeChunk.find(
+        {
+          ...baseFilter,
+          $text: { $search: cleanText },
+        },
+        {
+          vector: 0,
+          textScore: { $meta: 'textScore' },
+        },
+      )
+        .sort({ textScore: { $meta: 'textScore' } })
+        .limit(limit)
+        .lean(),
+    );
+  } else {
+    tasks.push(Promise.resolve([]));
+  }
+
+  const [exactIdHits, textHits] = await Promise.all(tasks);
+  const seen = new Set();
+  const combined = [];
+
+  for (const row of [...exactIdHits, ...textHits]) {
+    if (seen.has(row.chunk_id)) continue;
+    seen.add(row.chunk_id);
+    combined.push({
+      chunk_id: row.chunk_id,
+      source_type: row.source_type,
+      filename: row.filename,
+      citation_tag: row.citation_tag,
+      title: row.title || '',
+      section: row.section || '',
+      timestamp_utc: row.timestamp_utc || '',
+      parent_email_id: row.parent_email_id || '',
+      entity_ids: Array.isArray(row.entity_ids) ? row.entity_ids : [],
+      text: row.text,
+      fts_rank: combined.length + 1,
+      bm25_score: row.textScore ?? 1,
+    });
+    if (combined.length >= limit) break;
+  }
+
+  return combined;
 }
 
 /**
- * Run hybrid search: LanceDB vector top-20 + quoted FTS5 top-20 + RRF + exact-ID boost + rerank.
+ * Run hybrid search: MongoDB Atlas $vectorSearch top-20 + FTS5/Text top-20 + RRF + exact-ID boost + rerank.
  */
 export async function hybridSearch(
   query,
@@ -207,17 +233,31 @@ export async function hybridSearch(
   let ftsHits = [];
 
   if (projectId === 'mwi') {
-    const [mwiVec, projVec] = await Promise.all([
+    const [mwiVec, projFts] = await Promise.all([
       searchKnowledgeVectors(queryVector, filters),
-      searchProjectVectors('mwi', queryVector, filters),
+      searchProjectFts('mwi', query, filters),
     ]);
-    vectorHits = [...mwiVec, ...projVec].map((h, idx) => ({ ...h, vector_rank: idx + 1 }));
-    const mwiFts = searchKnowledgeFts(query, filters);
-    const projFts = searchProjectFts('mwi', query, filters);
-    ftsHits = [...mwiFts, ...projFts].map((h, idx) => ({ ...h, fts_rank: idx + 1 }));
+    vectorHits = mwiVec;
+    let mwiFts = [];
+    try {
+      mwiFts = searchKnowledgeFts(query, filters);
+    } catch {
+      mwiFts = [];
+    }
+    const mergedFts = [];
+    const seenIds = new Set();
+    for (const h of [...mwiFts, ...projFts]) {
+      if (!seenIds.has(h.chunk_id)) {
+        seenIds.add(h.chunk_id);
+        mergedFts.push({ ...h, fts_rank: mergedFts.length + 1 });
+      }
+    }
+    ftsHits = mergedFts.slice(0, 20);
   } else {
-    vectorHits = await searchProjectVectors(projectId, queryVector, filters);
-    ftsHits = searchProjectFts(projectId, query, filters);
+    [vectorHits, ftsHits] = await Promise.all([
+      searchProjectVectors(projectId, queryVector, filters),
+      searchProjectFts(projectId, query, filters),
+    ]);
   }
 
   const fused = new Map();

@@ -55,7 +55,7 @@ router.post('/', async (req, res) => {
 
     const activeProjectId = conversation.projectId || projectId || 'mwi';
 
-    if (activeProjectId !== 'mwi' && listProjectFiles(activeProjectId).length === 0) {
+    if (activeProjectId !== 'mwi' && (await listProjectFiles(activeProjectId)).length === 0) {
       return res.status(400).json({
         error: 'Please upload at least one file to this project before querying.',
       });

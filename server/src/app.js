@@ -8,6 +8,10 @@ import rateLimit from 'express-rate-limit';
 import { env } from './config/env.js';
 import { connectMongo, closeMongo } from './config/mongo.js';
 import { getEnterpriseDb, closeSqlite } from './config/sqlite.js';
+import { parseDocuments } from './ingest/parseDocs.js';
+import { parseEmails } from './ingest/parseEmails.js';
+import { parseSlack } from './ingest/parseSlack.js';
+import { buildAnalyticsAndKnowledgeDb } from './ingest/indexLogs.js';
 import healthRouter from './routes/health.js';
 import chatRouter from './routes/chat.js';
 import conversationsRouter from './routes/conversations.js';
@@ -63,6 +67,22 @@ app.use((err, _req, res, _next) => {
  * Initialize database connections and start the HTTP server.
  */
 export async function startServer() {
+  const analyticsDbPath = path.join(env.DATA_STORE_DIR, 'analytics_logs.db');
+  if (!fs.existsSync(analyticsDbPath) && fs.existsSync(env.DATASET_DIR)) {
+    console.log('[server] Building analytics_logs.db (FTS5 & logs) on startup...');
+    const [docRes, emailRes, slackRes] = await Promise.all([
+      parseDocuments(env.DATASET_DIR, env.DATA_STORE_DIR),
+      Promise.resolve(parseEmails(env.DATASET_DIR)),
+      Promise.resolve(parseSlack(env.DATASET_DIR)),
+    ]);
+    buildAnalyticsAndKnowledgeDb(env.DATASET_DIR, env.DATA_STORE_DIR, [
+      ...docRes.chunks,
+      ...emailRes.chunks,
+      ...slackRes.chunks,
+    ]);
+    console.log('[server] analytics_logs.db ready.');
+  }
+
   getEnterpriseDb();
   await connectMongo();
 

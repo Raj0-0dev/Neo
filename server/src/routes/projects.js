@@ -36,17 +36,26 @@ const uploadFilesSchema = z.object({
     .max(10),
 });
 
-router.get('/', (_req, res) => {
-  res.json({ projects: listProjects() });
+router.get('/', async (_req, res, next) => {
+  try {
+    const projects = await listProjects();
+    res.json({ projects });
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.post('/', (req, res) => {
-  const parsed = createProjectSchema.safeParse(req.body);
-  if (!parsed.success) {
-    return res.status(400).json({ error: parsed.error.flatten().fieldErrors });
+router.post('/', async (req, res, next) => {
+  try {
+    const parsed = createProjectSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.flatten().fieldErrors });
+    }
+    const project = await createProject(parsed.data);
+    res.status(201).json({ project });
+  } catch (err) {
+    next(err);
   }
-  const project = createProject(parsed.data);
-  res.status(201).json({ project });
 });
 
 router.delete('/:projectId', async (req, res, next) => {
@@ -55,7 +64,7 @@ router.delete('/:projectId', async (req, res, next) => {
     if (projectId === 'mwi') {
       return res.status(400).json({ error: 'Cannot delete the built-in MWI project.' });
     }
-    const existing = getProject(projectId);
+    const existing = await getProject(projectId);
     if (!existing) {
       return res.status(404).json({ error: 'Project not found' });
     }
@@ -71,7 +80,7 @@ router.delete('/:projectId', async (req, res, next) => {
     }
 
     await cleanupDeletedProject(projectId);
-    deleteProjectRecord(projectId);
+    await deleteProjectRecord(projectId);
 
     res.json({ ok: true, deletedProjectId: projectId });
   } catch (err) {
@@ -79,19 +88,25 @@ router.delete('/:projectId', async (req, res, next) => {
   }
 });
 
-router.get('/:projectId/files', (req, res) => {
-  const { projectId } = req.params;
-  const project = getProject(projectId);
-  if (!project) {
-    return res.status(404).json({ error: 'Project not found' });
+router.get('/:projectId/files', async (req, res, next) => {
+  try {
+    const { projectId } = req.params;
+    const project = await getProject(projectId);
+    if (!project) {
+      return res.status(404).json({ error: 'Project not found' });
+    }
+    const [files, schemaSummary] = await Promise.all([
+      listProjectFiles(projectId),
+      getProjectSchemaSummary(projectId),
+    ]);
+    res.json({
+      project,
+      files,
+      hasSqlTables: Boolean(schemaSummary),
+    });
+  } catch (err) {
+    next(err);
   }
-  const files = listProjectFiles(projectId);
-  const schemaSummary = getProjectSchemaSummary(projectId);
-  res.json({
-    project,
-    files,
-    hasSqlTables: Boolean(schemaSummary),
-  });
 });
 
 router.post(
@@ -100,7 +115,7 @@ router.post(
   async (req, res, next) => {
     try {
       const { projectId } = req.params;
-      const project = getProject(projectId);
+      const project = await getProject(projectId);
       if (!project) {
         return res.status(404).json({ error: 'Project not found' });
       }
@@ -124,7 +139,7 @@ router.post(
       res.status(201).json({
         ok: true,
         results,
-        files: listProjectFiles(projectId),
+        files: await listProjectFiles(projectId),
       });
     } catch (err) {
       if (err.message?.startsWith('Unsupported file type') || err.message?.startsWith('No extractable')) {
@@ -145,7 +160,7 @@ router.delete('/:projectId/files/:fileId', async (req, res, next) => {
     res.json({
       ok: true,
       deletedFileId: fileId,
-      files: listProjectFiles(projectId),
+      files: await listProjectFiles(projectId),
     });
   } catch (err) {
     next(err);

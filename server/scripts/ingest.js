@@ -1,4 +1,5 @@
 import { env } from '../src/config/env.js';
+import { closeMongo } from '../src/config/mongo.js';
 import { parseDocuments } from '../src/ingest/parseDocs.js';
 import { parseEmails } from '../src/ingest/parseEmails.js';
 import { parseSlack } from '../src/ingest/parseSlack.js';
@@ -42,11 +43,13 @@ async function main() {
     },
   );
 
-  console.log('[ingest] Writing vectors to data_store/lancedb/...');
+  console.log('[ingest] Writing chunks & vectors to MongoDB (knowledgechunks)...');
   const insertedCount = await ingestKnowledgeVectors(allChunks, vectors);
+  const dims = vectors[0]?.length || 0;
 
   const elapsedSec = ((Date.now() - started) / 1000).toFixed(2);
-  console.log(`[ingest] Completed: ${insertedCount} vectors indexed in ${elapsedSec}s.`);
+  console.log(`[ingest] Completed: ${insertedCount} vectors (dim=${dims}) indexed in ${elapsedSec}s.`);
+  await closeMongo();
 }
 
 main().catch((err) => {

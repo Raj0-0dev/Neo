@@ -5,7 +5,7 @@ import { env } from '../config/env.js';
 import { getEnterpriseDb } from '../config/sqlite.js';
 import { getLogContext } from '../services/tools/logTool.js';
 import { getDocPage, getThread } from '../services/tools/bundleTools.js';
-import { getProjectsDb } from '../services/projects/projectStore.js';
+import { KnowledgeChunk } from '../models/KnowledgeChunk.js';
 
 const router = Router();
 
@@ -23,7 +23,7 @@ const SQL_TABLE_PK = {
   incidents: 'incident_id',
 };
 
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   const type = String(req.query.type || '').trim().toUpperCase();
   const ref = String(req.query.ref || '').trim();
 
@@ -38,10 +38,10 @@ router.get('/', (req, res) => {
     const docRes = getDocPage({ filename, page });
 
     if (!docRes.ok) {
-      const pdb = getProjectsDb();
-      let rows = pdb
-        .prepare('SELECT chunk_id, filename, citation_tag, title, section, text FROM project_chunks WHERE filename = ? ORDER BY id ASC')
-        .all(filename);
+      let rows = await KnowledgeChunk.find({ filename })
+        .select('chunk_id filename citation_tag title section text -_id')
+        .sort({ _id: 1 })
+        .lean();
       if (fragment && rows.length > 0) {
         const targetTag = `[DOC: ${filename}#${fragment}]`;
         const exact = rows.filter((c) => c.citation_tag === targetTag);

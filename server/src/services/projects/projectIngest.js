@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import mammoth from 'mammoth';
-import { parse as parseCsv } from 'csv-parse/sync';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { reconstructPdfPageText } from '../../ingest/parseDocs.js';
 import {
@@ -10,6 +9,8 @@ import {
   slugifySection,
   splitMarkdownTableAware,
 } from '../../ingest/chunkUtils.js';
+import { connectMongo } from '../../config/mongo.js';
+import { ProjectFile } from '../../models/ProjectFile.js';
 import { embedTexts } from '../retrieval/embedder.js';
 import {
   upsertProjectVectors,
@@ -17,7 +18,6 @@ import {
   dropProjectVectors,
 } from '../retrieval/vectorStore.js';
 import {
-  getProjectsDb,
   getProject,
   findProjectFileByName,
   getProjectFile,
@@ -25,53 +25,10 @@ import {
 import {
   openProjectTablesDb,
   getProjectTablesDbPath,
+  populateCsvTableInDb,
 } from './projectSqlTool.js';
 
 const SUPPORTED_EXTS = new Set(['.pdf', '.docx', '.md', '.txt', '.log', '.json', '.csv']);
-
-function sanitizeIdentifier(raw, fallback = 'col') {
-  const cleaned = String(raw || '')
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_]+/g, '_')
-    .replace(/^_+|_+$/g, '');
-  if (!cleaned) return fallback;
-  return /^\d/.test(cleaned) ? `c_${cleaned}` : cleaned;
-}
-
-function inferSqliteColumnType(values) {
-  let hasInt = false;
-  let hasFloat = false;
-  for (const v of values) {
-    if (v === null || v === undefined || String(v).trim() === '') continue;
-    const str = String(v).trim();
-    if (/^-?\d+$/.test(str)) {
-      hasInt = true;
-    } else if (/^-?\d+(?:\.\d+)?$/.test(str)) {
-      hasFloat = true;
-    } else {
-      return 'TEXT';
-    }
-  }
-  if (hasFloat) return 'REAL';
-  if (hasInt) return 'INTEGER';
-  return 'TEXT';
-}
-
-function coerceValue(raw, type) {
-  if (raw === null || raw === undefined) return null;
-  const str = String(raw).trim();
-  if (str === '') return null;
-  if (type === 'INTEGER') {
-    const n = Number.parseInt(str, 10);
-    return Number.isNaN(n) ? null : n;
-  }
-  if (type === 'REAL') {
-    const n = Number.parseFloat(str);
-    return Number.isNaN(n) ? null : n;
-  }
-  return str;
-}
 
 async function parsePdfBuffer(buffer, filename, projectId) {
   const data = new Uint8Array(buffer);
@@ -187,55 +144,12 @@ function parsePlainTextBuffer(buffer, filename, projectId, ext) {
 
 function importCsvToProjectDbAndChunks(buffer, filename, projectId) {
   const csvText = buffer.toString('utf8');
-  const records = parseCsv(csvText, {
-    columns: true,
-    skip_empty_lines: true,
-    trim: true,
-    relax_column_count: true,
-  });
+  const { tableName, columns, records } = populateCsvTableInDb(projectId, filename, csvText);
 
   if (!records || records.length === 0) {
-    return { tableName: '', chunks: [] };
+    return { tableName: '', csvContent: '', chunks: [] };
   }
 
-  const baseName = path.basename(filename, path.extname(filename));
-  const tableName = sanitizeIdentifier(baseName, 'uploaded_table');
-  const rawHeaders = Object.keys(records[0]);
-  const usedCols = new Set();
-  const columns = rawHeaders.map((h, i) => {
-    let col = sanitizeIdentifier(h, `col_${i + 1}`);
-    while (usedCols.has(col)) col = `${col}_${i + 1}`;
-    usedCols.add(col);
-    const sampleVals = records.slice(0, 100).map((r) => r[h]);
-    return {
-      raw: h,
-      name: col,
-      type: inferSqliteColumnType(sampleVals),
-    };
-  });
-
-  const tablesDb = openProjectTablesDb(projectId, { create: true });
-  try {
-    tablesDb.exec(`DROP TABLE IF EXISTS "${tableName}"`);
-    const colDefs = columns.map((c) => `"${c.name}" ${c.type}`).join(', ');
-    tablesDb.exec(`CREATE TABLE "${tableName}" (${colDefs})`);
-
-    const placeholders = columns.map(() => '?').join(', ');
-    const insertStmt = tablesDb.prepare(
-      `INSERT INTO "${tableName}" (${columns.map((c) => `"${c.name}"`).join(', ')}) VALUES (${placeholders})`,
-    );
-
-    const insertMany = tablesDb.transaction((rows) => {
-      for (const row of rows) {
-        insertStmt.run(...columns.map((c) => coerceValue(row[c.raw], c.type)));
-      }
-    });
-    insertMany(records);
-  } finally {
-    tablesDb.close();
-  }
-
-  // Also create compact searchable chunks (grouped 20 rows per chunk) for hybrid search
   const chunks = [];
   const groupSize = 20;
   for (let i = 0; i < records.length; i += groupSize) {
@@ -261,18 +175,18 @@ function importCsvToProjectDbAndChunks(buffer, filename, projectId) {
     );
   }
 
-  return { tableName, chunks };
+  return { tableName, csvContent: csvText, chunks };
 }
 
 /**
  * Delete a single uploaded file's chunks, vectors, and optional CSV SQL table.
  */
 export async function deleteUploadedFile(projectId, fileId) {
-  const file = getProjectFile(projectId, fileId);
+  const file = await getProjectFile(projectId, fileId);
   if (!file) return false;
 
-  const db = getProjectsDb();
-  db.prepare('DELETE FROM project_files WHERE id = ? AND project_id = ?').run(fileId, projectId);
+  await connectMongo();
+  await ProjectFile.deleteOne({ id: fileId, project_id: projectId });
 
   if (file.table_name) {
     const tablesDb = openProjectTablesDb(projectId, { create: false });
@@ -290,9 +204,11 @@ export async function deleteUploadedFile(projectId, fileId) {
 }
 
 /**
- * Clean up all LanceDB vectors and SQLite tables for a deleted custom project.
+ * Clean up all MongoDB vectors/files and local temp SQLite tables for a deleted custom project.
  */
 export async function cleanupDeletedProject(projectId) {
+  await connectMongo();
+  await ProjectFile.deleteMany({ project_id: projectId });
   await dropProjectVectors(projectId);
   const dbPath = getProjectTablesDbPath(projectId);
   const projectDir = path.dirname(dbPath);
@@ -302,10 +218,10 @@ export async function cleanupDeletedProject(projectId) {
 }
 
 /**
- * Parse, chunk, embed, and index an uploaded file into a project.
+ * Parse, chunk, embed, and index an uploaded file into a project (persisted in MongoDB).
  */
 export async function ingestUploadedFile({ projectId, filename, buffer }) {
-  const project = getProject(projectId);
+  const project = await getProject(projectId);
   if (!project) {
     throw new Error(`Project "${projectId}" not found.`);
   }
@@ -319,7 +235,7 @@ export async function ingestUploadedFile({ projectId, filename, buffer }) {
   }
 
   const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
-  const existing = findProjectFileByName(projectId, safeFilename);
+  const existing = await findProjectFileByName(projectId, safeFilename);
   if (existing && existing.sha256 === sha256) {
     return { status: 'skipped_unchanged', file: existing };
   }
@@ -329,6 +245,7 @@ export async function ingestUploadedFile({ projectId, filename, buffer }) {
 
   let chunks = [];
   let tableName = '';
+  let csvContent = '';
 
   if (ext === '.pdf') {
     chunks = await parsePdfBuffer(buffer, safeFilename, projectId);
@@ -337,6 +254,7 @@ export async function ingestUploadedFile({ projectId, filename, buffer }) {
   } else if (ext === '.csv') {
     const res = importCsvToProjectDbAndChunks(buffer, safeFilename, projectId);
     tableName = res.tableName;
+    csvContent = res.csvContent;
     chunks = res.chunks;
   } else {
     chunks = parsePlainTextBuffer(buffer, safeFilename, projectId, ext);
@@ -353,53 +271,25 @@ export async function ingestUploadedFile({ projectId, filename, buffer }) {
 
   const fileId = crypto.randomUUID();
   const createdAt = new Date().toISOString();
-  const db = getProjectsDb();
 
-  const insertAll = db.transaction(() => {
-    db.prepare(
-      `INSERT INTO project_files (id, project_id, filename, ext, size_bytes, sha256, chunk_count, table_name, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      fileId,
-      projectId,
-      safeFilename,
-      ext,
-      buffer.length,
-      sha256,
-      chunks.length,
-      tableName,
-      createdAt,
-    );
-
-    const insertChunk = db.prepare(
-      `INSERT INTO project_chunks
-       (project_id, file_id, chunk_id, source_type, filename, citation_tag, title, section, timestamp_utc, parent_email_id, entity_ids, text)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-
-    for (const c of chunks) {
-      insertChunk.run(
-        projectId,
-        fileId,
-        c.chunk_id,
-        c.source_type || 'document',
-        c.filename,
-        c.citation_tag,
-        c.title || '',
-        c.section || '',
-        c.timestamp_utc || '',
-        c.parent_email_id || '',
-        (c.entity_ids || []).join(' '),
-        c.text,
-      );
-    }
+  await connectMongo();
+  await ProjectFile.create({
+    id: fileId,
+    project_id: projectId,
+    filename: safeFilename,
+    ext,
+    size_bytes: buffer.length,
+    sha256,
+    chunk_count: chunks.length,
+    table_name: tableName,
+    csv_content: csvContent,
+    created_at: createdAt,
   });
 
-  insertAll();
-  await upsertProjectVectors(projectId, chunks, vectors);
+  await upsertProjectVectors(projectId, chunks, vectors, fileId);
 
   return {
     status: existing ? 'updated' : 'indexed',
-    file: getProjectFile(projectId, fileId),
+    file: await getProjectFile(projectId, fileId),
   };
 }

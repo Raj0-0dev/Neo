@@ -1,129 +1,57 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import crypto from 'node:crypto';
-import Database from 'better-sqlite3';
-import { env } from '../../config/env.js';
+import { connectMongo } from '../../config/mongo.js';
+import { Project } from '../../models/Project.js';
+import { ProjectFile } from '../../models/ProjectFile.js';
 
-let projectsDb = null;
-
-/**
- * Open or initialize data_store/projects.db for multi-workspace projects,
- * uploaded file metadata, and uploaded chunk FTS5 indexing.
- */
-export function getProjectsDb() {
-  if (projectsDb) return projectsDb;
-  fs.mkdirSync(env.DATA_STORE_DIR, { recursive: true });
-  const dbPath = path.join(env.DATA_STORE_DIR, 'projects.db');
-  projectsDb = new Database(dbPath);
-  projectsDb.pragma('journal_mode = WAL');
-  projectsDb.pragma('foreign_keys = ON');
-
-  projectsDb.exec(`
-    CREATE TABLE IF NOT EXISTS projects (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      description TEXT DEFAULT '',
-      is_default INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS project_files (
-      id TEXT PRIMARY KEY,
-      project_id TEXT NOT NULL,
-      filename TEXT NOT NULL,
-      ext TEXT NOT NULL,
-      size_bytes INTEGER NOT NULL DEFAULT 0,
-      sha256 TEXT NOT NULL,
-      chunk_count INTEGER NOT NULL DEFAULT 0,
-      table_name TEXT DEFAULT '',
-      created_at TEXT NOT NULL,
-      FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS project_chunks (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      project_id TEXT NOT NULL,
-      file_id TEXT NOT NULL,
-      chunk_id TEXT NOT NULL UNIQUE,
-      source_type TEXT NOT NULL DEFAULT 'document',
-      filename TEXT NOT NULL,
-      citation_tag TEXT NOT NULL,
-      title TEXT DEFAULT '',
-      section TEXT DEFAULT '',
-      timestamp_utc TEXT DEFAULT '',
-      parent_email_id TEXT DEFAULT '',
-      entity_ids TEXT DEFAULT '',
-      text TEXT NOT NULL,
-      FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
-      FOREIGN KEY (file_id) REFERENCES project_files(id) ON DELETE CASCADE
-    );
-
-    CREATE VIRTUAL TABLE IF NOT EXISTS project_chunks_fts USING fts5(
-      text,
-      title,
-      section,
-      entity_ids,
-      filename,
-      content='project_chunks',
-      content_rowid='id',
-      tokenize='porter unicode61'
-    );
-
-    CREATE TRIGGER IF NOT EXISTS project_chunks_ai AFTER INSERT ON project_chunks BEGIN
-      INSERT INTO project_chunks_fts(rowid, text, title, section, entity_ids, filename)
-      VALUES (new.id, new.text, new.title, new.section, new.entity_ids, new.filename);
-    END;
-
-    CREATE TRIGGER IF NOT EXISTS project_chunks_ad AFTER DELETE ON project_chunks BEGIN
-      INSERT INTO project_chunks_fts(project_chunks_fts, rowid, text, title, section, entity_ids, filename)
-      VALUES ('delete', old.id, old.text, old.title, old.section, old.entity_ids, old.filename);
-    END;
-  `);
-
-  // Seed default protected MWI project if missing
-  const existingMwi = projectsDb.prepare('SELECT id FROM projects WHERE id = ?').get('mwi');
-  if (!existingMwi) {
-    projectsDb
-      .prepare(
-        'INSERT INTO projects (id, name, description, is_default, created_at) VALUES (?, ?, ?, 1, ?)',
-      )
-      .run(
-        'mwi',
-        'MWI Enterprise Investigation',
-        'Built-in MWI Enterprise dataset (PDFs, Slack, Emails, Logs & SQLite) plus uploaded files',
-        new Date().toISOString(),
-      );
+async function ensureDefaultMwiProject() {
+  await connectMongo();
+  const existing = await Project.findOne({ id: 'mwi' }).lean();
+  if (!existing) {
+    await Project.create({
+      id: 'mwi',
+      name: 'MWI Enterprise Investigation',
+      description: 'Built-in MWI Enterprise dataset (PDFs, Slack, Emails, Logs & SQLite) plus uploaded files',
+      is_default: true,
+      created_at: new Date().toISOString(),
+    });
   }
-
-  return projectsDb;
 }
 
-export function listProjects() {
-  const db = getProjectsDb();
-  const projects = db
-    .prepare(
-      `SELECT p.*, COUNT(f.id) AS uploaded_file_count
-       FROM projects p
-       LEFT JOIN project_files f ON f.project_id = p.id
-       GROUP BY p.id
-       ORDER BY p.is_default DESC, p.created_at ASC`,
-    )
-    .all();
+export async function listProjects() {
+  await ensureDefaultMwiProject();
+  const [projects, counts] = await Promise.all([
+    Project.find().sort({ is_default: -1, created_at: 1 }).lean(),
+    ProjectFile.aggregate([
+      { $group: { _id: '$project_id', count: { $sum: 1 } } },
+    ]),
+  ]);
+
+  const countMap = new Map(counts.map((c) => [c._id, c.count]));
   return projects.map((p) => ({
-    ...p,
+    id: p.id,
+    name: p.name,
+    description: p.description || '',
     is_default: Boolean(p.is_default),
+    created_at: p.created_at,
+    uploaded_file_count: countMap.get(p.id) || 0,
   }));
 }
 
-export function getProject(projectId) {
-  const db = getProjectsDb();
-  const row = db.prepare('SELECT * FROM projects WHERE id = ?').get(projectId);
+export async function getProject(projectId) {
+  await ensureDefaultMwiProject();
+  const row = await Project.findOne({ id: projectId }).lean();
   if (!row) return null;
-  return { ...row, is_default: Boolean(row.is_default) };
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description || '',
+    is_default: Boolean(row.is_default),
+    created_at: row.created_at,
+  };
 }
 
-export function createProject({ name, description = '' }) {
-  const db = getProjectsDb();
+export async function createProject({ name, description = '' }) {
+  await ensureDefaultMwiProject();
   const slug = name
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
@@ -133,44 +61,44 @@ export function createProject({ name, description = '' }) {
   const id = `${slug || 'project'}-${suffix}`;
   const createdAt = new Date().toISOString();
 
-  db.prepare(
-    'INSERT INTO projects (id, name, description, is_default, created_at) VALUES (?, ?, ?, 0, ?)',
-  ).run(id, name.trim(), description.trim(), createdAt);
+  await Project.create({
+    id,
+    name: name.trim(),
+    description: description.trim(),
+    is_default: false,
+    created_at: createdAt,
+  });
 
   return getProject(id);
 }
 
-export function deleteProjectRecord(projectId) {
+export async function deleteProjectRecord(projectId) {
   if (projectId === 'mwi') {
     throw new Error('Cannot delete the built-in MWI project.');
   }
-  const db = getProjectsDb();
-  const info = db.prepare('DELETE FROM projects WHERE id = ? AND is_default = 0').run(projectId);
-  return info.changes > 0;
+  await connectMongo();
+  const res = await Project.deleteOne({ id: projectId, is_default: false });
+  return res.deletedCount > 0;
 }
 
-export function listProjectFiles(projectId) {
-  const db = getProjectsDb();
-  return db
-    .prepare(
-      `SELECT id, project_id, filename, ext, size_bytes, sha256, chunk_count, table_name, created_at
-       FROM project_files
-       WHERE project_id = ?
-       ORDER BY created_at DESC`,
-    )
-    .all(projectId);
+export async function listProjectFiles(projectId) {
+  await connectMongo();
+  return ProjectFile.find({ project_id: projectId })
+    .select('-csv_content -_id -__v')
+    .sort({ created_at: -1 })
+    .lean();
 }
 
-export function getProjectFile(projectId, fileId) {
-  const db = getProjectsDb();
-  return db
-    .prepare('SELECT * FROM project_files WHERE id = ? AND project_id = ?')
-    .get(fileId, projectId);
+export async function getProjectFile(projectId, fileId) {
+  await connectMongo();
+  return ProjectFile.findOne({ id: fileId, project_id: projectId })
+    .select('-csv_content -_id -__v')
+    .lean();
 }
 
-export function findProjectFileByName(projectId, filename) {
-  const db = getProjectsDb();
-  return db
-    .prepare('SELECT * FROM project_files WHERE project_id = ? AND filename = ?')
-    .get(projectId, filename);
+export async function findProjectFileByName(projectId, filename) {
+  await connectMongo();
+  return ProjectFile.findOne({ project_id: projectId, filename })
+    .select('-csv_content -_id -__v')
+    .lean();
 }

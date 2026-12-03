@@ -1,7 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import { parse as parseCsv } from 'csv-parse/sync';
 import { env } from '../../config/env.js';
+import { connectMongo } from '../../config/mongo.js';
+import { ProjectFile } from '../../models/ProjectFile.js';
 import { validateReadOnlySql } from '../tools/sqlTool.js';
 
 const MAX_LIMIT = 100;
@@ -22,11 +25,132 @@ export function openProjectTablesDb(projectId, { create = false } = {}) {
   return new Database(dbPath);
 }
 
+function sanitizeIdentifier(raw, fallback = 'col') {
+  const cleaned = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  if (!cleaned) return fallback;
+  return /^\d/.test(cleaned) ? `c_${cleaned}` : cleaned;
+}
+
+function inferSqliteColumnType(values) {
+  let hasInt = false;
+  let hasFloat = false;
+  for (const v of values) {
+    if (v === null || v === undefined || String(v).trim() === '') continue;
+    const str = String(v).trim();
+    if (/^-?\d+$/.test(str)) {
+      hasInt = true;
+    } else if (/^-?\d+(?:\.\d+)?$/.test(str)) {
+      hasFloat = true;
+    } else {
+      return 'TEXT';
+    }
+  }
+  if (hasFloat) return 'REAL';
+  if (hasInt) return 'INTEGER';
+  return 'TEXT';
+}
+
+function coerceValue(raw, type) {
+  if (raw === null || raw === undefined) return null;
+  const str = String(raw).trim();
+  if (str === '') return null;
+  if (type === 'INTEGER') {
+    const n = Number.parseInt(str, 10);
+    return Number.isNaN(n) ? null : n;
+  }
+  if (type === 'REAL') {
+    const n = Number.parseFloat(str);
+    return Number.isNaN(n) ? null : n;
+  }
+  return str;
+}
+
+/**
+ * Import a CSV string into project's local tables.db and return { tableName, columns, records }.
+ */
+export function populateCsvTableInDb(projectId, filename, csvText) {
+  const records = parseCsv(csvText, {
+    columns: true,
+    skip_empty_lines: true,
+    trim: true,
+    relax_column_count: true,
+  });
+
+  if (!records || records.length === 0) {
+    return { tableName: '', columns: [], records: [] };
+  }
+
+  const baseName = path.basename(filename, path.extname(filename));
+  const tableName = sanitizeIdentifier(baseName, 'uploaded_table');
+  const rawHeaders = Object.keys(records[0]);
+  const usedCols = new Set();
+  const columns = rawHeaders.map((h, i) => {
+    let col = sanitizeIdentifier(h, `col_${i + 1}`);
+    while (usedCols.has(col)) col = `${col}_${i + 1}`;
+    usedCols.add(col);
+    const sampleVals = records.slice(0, 100).map((r) => r[h]);
+    return {
+      raw: h,
+      name: col,
+      type: inferSqliteColumnType(sampleVals),
+    };
+  });
+
+  const tablesDb = openProjectTablesDb(projectId, { create: true });
+  try {
+    tablesDb.exec(`DROP TABLE IF EXISTS "${tableName}"`);
+    const colDefs = columns.map((c) => `"${c.name}" ${c.type}`).join(', ');
+    tablesDb.exec(`CREATE TABLE "${tableName}" (${colDefs})`);
+
+    const placeholders = columns.map(() => '?').join(', ');
+    const insertStmt = tablesDb.prepare(
+      `INSERT INTO "${tableName}" (${columns.map((c) => `"${c.name}"`).join(', ')}) VALUES (${placeholders})`,
+    );
+
+    const insertMany = tablesDb.transaction((rows) => {
+      for (const row of rows) {
+        insertStmt.run(...columns.map((c) => coerceValue(row[c.raw], c.type)));
+      }
+    });
+    insertMany(records);
+  } finally {
+    tablesDb.close();
+  }
+
+  return { tableName, columns, records };
+}
+
+/**
+ * Hydrate local tables.db from MongoDB ProjectFile csv_content if the container disk was reset.
+ */
+export async function ensureProjectTablesDb(projectId) {
+  const dbPath = getProjectTablesDbPath(projectId);
+  if (fs.existsSync(dbPath)) return true;
+
+  await connectMongo();
+  const csvFiles = await ProjectFile.find({
+    project_id: projectId,
+    ext: '.csv',
+    csv_content: { $ne: '' },
+  }).lean();
+
+  if (csvFiles.length === 0) return false;
+  for (const f of csvFiles) {
+    populateCsvTableInDb(projectId, f.filename, f.csv_content);
+  }
+  return fs.existsSync(dbPath);
+}
+
 /**
  * Dynamically inspect tables, columns, sample rows, and low-cardinality distinct values
  * for a project's uploaded CSV/tabular SQLite database.
  */
-export function getProjectSchemaSummary(projectId) {
+export async function getProjectSchemaSummary(projectId) {
+  await ensureProjectTablesDb(projectId);
   const db = openProjectTablesDb(projectId, { create: false });
   if (!db) return null;
 
@@ -80,7 +204,7 @@ export function getProjectSchemaSummary(projectId) {
 /**
  * Execute a read-only SELECT/WITH query against a custom project's uploaded tables.db.
  */
-export function queryProjectDb(projectId, { sql, limit = DEFAULT_LIMIT, offset = 0 } = {}) {
+export async function queryProjectDb(projectId, { sql, limit = DEFAULT_LIMIT, offset = 0 } = {}) {
   const validation = validateReadOnlySql(sql);
   if (!validation.valid) {
     return {
@@ -90,6 +214,7 @@ export function queryProjectDb(projectId, { sql, limit = DEFAULT_LIMIT, offset =
     };
   }
 
+  await ensureProjectTablesDb(projectId);
   const dbPath = getProjectTablesDbPath(projectId);
   if (!fs.existsSync(dbPath)) {
     return {
@@ -143,7 +268,7 @@ export function queryProjectDb(projectId, { sql, limit = DEFAULT_LIMIT, offset =
     return {
       ok: false,
       error: err.message,
-      schemaHint: getProjectSchemaSummary(projectId)?.slice(0, 1500) || '',
+      schemaHint: (await getProjectSchemaSummary(projectId))?.slice(0, 1500) || '',
     };
   } finally {
     db.close();
