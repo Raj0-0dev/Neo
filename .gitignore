@@ -14,6 +14,7 @@ dist/
 
 # Logs
 *.log
+!mwi_dataset/logs/*.log
 
 # Local evaluation scripts (kept local only)
 server/scripts/eval.*
