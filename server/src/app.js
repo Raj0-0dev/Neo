@@ -45,15 +45,13 @@ app.use('/api/chat', chatLimiter, chatRouter);
 app.use('/api/conversations', conversationsRouter);
 app.use('/api/evidence', evidenceRouter);
 
-if (env.NODE_ENV === 'production') {
-  const clientDistDir = path.join(env.REPO_ROOT, 'client', 'dist');
-  if (fs.existsSync(clientDistDir)) {
-    app.use(express.static(clientDistDir));
-    app.get('*', (req, res, next) => {
-      if (req.path.startsWith('/api/')) return next();
-      return res.sendFile(path.join(clientDistDir, 'index.html'));
-    });
-  }
+const clientDistDir = path.join(env.REPO_ROOT, 'client', 'dist');
+if (fs.existsSync(clientDistDir)) {
+  app.use(express.static(clientDistDir));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api/')) return next();
+    return res.sendFile(path.join(clientDistDir, 'index.html'));
+  });
 }
 
 app.use((err, _req, res, _next) => {
